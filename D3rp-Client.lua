@@ -1,6 +1,6 @@
--- D3rp Client V1.0.3
--- LocalScript for your own Roblox Studio experience.
--- Black / bright-red interface, double outlines, Settings, and optional dynamic animations.
+-- D3rp Client V1.0.7
+-- LocalScript for your own Roblox experience.
+-- Black / bright-red interface, double outlines, Settings, and smooth dynamic animations.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -15,16 +15,32 @@ local RED = Color3.fromRGB(255, 0, 0)
 local DARK_RED = Color3.fromRGB(125, 0, 0)
 local BLACK = Color3.fromRGB(8, 8, 8)
 local WHITE = Color3.fromRGB(255, 255, 255)
-local PANEL = Color3.fromRGB(14, 14, 14)
 local ACCENT = RED
 local THEME_TEXT = WHITE
+local OWNER_USER_ID = 9638367776
 
-local previous = playerGui:FindFirstChild("CoolGuiV2")
-if previous then previous:Destroy() end
-local previousHubs = playerGui:FindFirstChild("D3rpHubsGui")
-if previousHubs then previousHubs:Destroy() end
-local previousBaseplateHub = playerGui:FindFirstChild("D3rpJustABaseplateHubGui")
-if previousBaseplateHub then previousBaseplateHub:Destroy() end
+-- Shared state. Declared up front so every function sees the same variables.
+local maxWalkSpeed = 200
+local walkSpeed, jumpPower, infiniteJump = 16, 50, false
+local flySpeed = 50
+local setWalkSpeedSlider, setJumpPowerSlider
+local hideKeyCode = Enum.KeyCode.Q
+local mainHidden = false
+
+local function getCharacter() return player.Character end
+local function getHumanoid()
+    local character = player.Character
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+-- Remove any previous copy of the client.
+for _, name in ipairs({
+    "CoolGuiV2", "D3rpHubsGui", "D3rpJustABaseplateHubGui",
+    "D3rpTooltipOverlay", "D3rpJoinNotifications", "D3rpStartupIntro",
+}) do
+    local old = playerGui:FindFirstChild(name)
+    if old then old:Destroy() end
+end
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "CoolGuiV2"
@@ -36,6 +52,15 @@ local dynamicAnimations = true
 local activeTweens = {}
 local normalSizes = {}
 local lastWindowSizes = {}
+local restPositions = {}
+
+-- Every global connection is tracked so closing the client cleans up fully.
+local connections = {}
+local extraGuis = {}
+local function track(connection)
+    table.insert(connections, connection)
+    return connection
+end
 
 local function addDoubleOutline(object, thickness)
     object.BorderColor3 = ACCENT
@@ -50,6 +75,7 @@ local function addDoubleOutline(object, thickness)
     return stroke
 end
 
+-- Registered tween: starting a new one on the same object cancels the old one.
 local function tween(object, duration, properties, style, direction)
     if not object or not object.Parent then return nil end
     local old = activeTweens[object]
@@ -64,28 +90,74 @@ local function tween(object, duration, properties, style, direction)
     return t
 end
 
+-- Fire-and-forget tween that never cancels other tweens on the same object.
+local function quickTween(object, duration, properties)
+    if object and object.Parent then
+        TweenService:Create(object, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), properties):Play()
+    end
+end
+
+-- Windows scale around their center and never get stuck invisible.
 local function animateWindow(frame, open, finalSize)
     if not frame or not frame.Parent then return end
     if not dynamicAnimations then
         frame.Visible = open
-        if open and finalSize then frame.Size = finalSize end
+        if open then
+            if finalSize then frame.Size = finalSize end
+            if restPositions[frame] then frame.Position = restPositions[frame] end
+        end
         return
     end
+
+    local function shrunk(size)
+        return UDim2.fromOffset(math.max(1, size.X.Offset * 0.9), math.max(1, size.Y.Offset * 0.9))
+    end
+    local function recentered(pos, full, small)
+        return UDim2.new(
+            pos.X.Scale, pos.X.Offset + (full.X.Offset - small.X.Offset) / 2,
+            pos.Y.Scale, pos.Y.Offset + (full.Y.Offset - small.Y.Offset) / 2
+        )
+    end
+
     if open then
+        local full = finalSize or lastWindowSizes[frame] or normalSizes[frame] or frame.Size
+        local rest = restPositions[frame] or frame.Position
+        restPositions[frame] = rest
+        lastWindowSizes[frame] = full
+        local small = shrunk(full)
         frame.Visible = true
-        local targetSize = finalSize or lastWindowSizes[frame] or normalSizes[frame]
-        if not targetSize then targetSize = frame.Size end
-        lastWindowSizes[frame] = targetSize
-        frame:SetAttribute("AnimatingOpen", true)
-        frame.Size = UDim2.fromOffset(math.max(1, targetSize.X.Offset * 0.88), math.max(1, targetSize.Y.Offset * 0.88))
-        frame.BackgroundTransparency = 0.35
-        local t = tween(frame, 0.22, {Size = targetSize, BackgroundTransparency = 0}, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
-        if t then t.Completed:Connect(function() if frame and frame.Parent then frame:SetAttribute("AnimatingOpen", false) end end) end
+        frame.Size = small
+        frame.Position = recentered(rest, full, small)
+        frame.BackgroundTransparency = 0.4
+        tween(frame, 0.25, {Size = full, Position = rest, BackgroundTransparency = 0},
+            Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
     else
-        local size = frame.Size
-        lastWindowSizes[frame] = size
-        local t = tween(frame, 0.16, {Size = UDim2.fromOffset(math.max(1, size.X.Offset * 0.88), math.max(1, size.Y.Offset * 0.88)), BackgroundTransparency = 0.35}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-        if t then t.Completed:Connect(function() if frame and frame.Parent then frame.Visible = false; frame.BackgroundTransparency = 0 end end) else frame.Visible = false end
+        local full = frame.Size
+        local rest = frame.Position
+        if activeTweens[frame] and restPositions[frame] then
+            rest = restPositions[frame]
+            full = lastWindowSizes[frame] or full
+        end
+        restPositions[frame] = rest
+        lastWindowSizes[frame] = full
+        local small = shrunk(full)
+        local t = tween(frame, 0.18, {
+            Size = small,
+            Position = recentered(rest, full, small),
+            BackgroundTransparency = 0.4,
+        }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+        if t then
+            t.Completed:Connect(function(state)
+                if state == Enum.PlaybackState.Completed and frame.Parent then
+                    frame.Visible = false
+                    frame.Size = full
+                    frame.Position = rest
+                    frame.BackgroundTransparency = 0
+                end
+            end)
+        else
+            frame.Visible = false
+        end
     end
 end
 
@@ -99,8 +171,9 @@ local function styleButton(button, text, color)
     button.TextSize = 15
     button.AutoButtonColor = false
     addDoubleOutline(button, 1)
+    local hoverColor = Color3.fromRGB(35, 0, 0)
     button.MouseEnter:Connect(function()
-        if dynamicAnimations then tween(button, 0.1, {BackgroundColor3 = Color3.fromRGB(35, 0, 0)}) else button.BackgroundColor3 = Color3.fromRGB(35, 0, 0) end
+        if dynamicAnimations then tween(button, 0.1, {BackgroundColor3 = hoverColor}) else button.BackgroundColor3 = hoverColor end
     end)
     button.MouseLeave:Connect(function()
         if dynamicAnimations then tween(button, 0.1, {BackgroundColor3 = BLACK}) else button.BackgroundColor3 = BLACK end
@@ -143,60 +216,76 @@ local function makeWindow(name, title, size, position, parent)
     return frame, header, close
 end
 
--- Smooth custom dragging: mouse/touch movement is interpolated while animations are enabled.
+-- Smooth dragging: the window glides toward the cursor and keeps settling after release.
 local function makeDraggable(frame, handle)
     handle.Active = true
     local dragging = false
-    local dragInput, dragStart, startPosition
-    local targetPosition
-    local dragConnection
+    local dragStart, startPosition, targetPosition, stepConnection
+
+    local function step(dt)
+        if not targetPosition then return end
+        local alpha = dynamicAnimations and (1 - math.exp(-dt * 22)) or 1
+        local p = frame.Position
+        local nx = p.X.Offset + (targetPosition.X.Offset - p.X.Offset) * alpha
+        local ny = p.Y.Offset + (targetPosition.Y.Offset - p.Y.Offset) * alpha
+        if not dragging
+            and math.abs(targetPosition.X.Offset - nx) < 0.5
+            and math.abs(targetPosition.Y.Offset - ny) < 0.5 then
+            frame.Position = targetPosition
+            restPositions[frame] = targetPosition
+            if stepConnection then stepConnection:Disconnect(); stepConnection = nil end
+            return
+        end
+        frame.Position = UDim2.new(targetPosition.X.Scale, nx, targetPosition.Y.Scale, ny)
+        restPositions[frame] = frame.Position
+    end
 
     handle.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
-            dragInput = input
             dragStart = input.Position
             startPosition = frame.Position
             targetPosition = frame.Position
-            if dragConnection then dragConnection:Disconnect() end
-            dragConnection = RunService.RenderStepped:Connect(function(dt)
-                if not dragging or not targetPosition then return end
-                if dynamicAnimations then
-                    local alpha = 1 - math.exp(-dt * 24)
-                    frame.Position = UDim2.new(
-                        frame.Position.X.Scale + (targetPosition.X.Scale - frame.Position.X.Scale) * alpha,
-                        frame.Position.X.Offset + (targetPosition.X.Offset - frame.Position.X.Offset) * alpha,
-                        frame.Position.Y.Scale + (targetPosition.Y.Scale - frame.Position.Y.Scale) * alpha,
-                        frame.Position.Y.Offset + (targetPosition.Y.Offset - frame.Position.Y.Offset) * alpha
-                    )
-                else
-                    frame.Position = targetPosition
-                end
-            end)
+            if not stepConnection then
+                stepConnection = RunService.RenderStepped:Connect(step)
+            end
         end
     end)
-    handle.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then dragInput = input end
-    end)
-    UIS.InputChanged:Connect(function(input)
-        if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
-            local delta = input.Position - dragStart
-            targetPosition = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+    track(UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - dragStart
+            targetPosition = UDim2.new(
+                startPosition.X.Scale, startPosition.X.Offset + d.X,
+                startPosition.Y.Scale, startPosition.Y.Offset + d.Y
+            )
         end
-    end)
-    UIS.InputEnded:Connect(function(input)
+    end))
+    track(UIS.InputEnded:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            if dragging and targetPosition then frame.Position = targetPosition end
             dragging = false
-            if dragConnection then dragConnection:Disconnect(); dragConnection = nil end
         end
-    end)
+    end))
 end
 
-local main, heading, closeButton = makeWindow("Main", "D3rp Client V1.0.3", UDim2.fromOffset(350, 420), UDim2.new(0.5, -175, 0.5, -210), gui)
+------------------------------------------------------------------
+-- MAIN WINDOW
+------------------------------------------------------------------
+local main, heading, closeButton = makeWindow("Main", "D3rp Client V1.0.7", UDim2.fromOffset(350, 420), UDim2.new(0.5, -175, 0.5, -210), gui)
 makeDraggable(main, heading)
 
--- Disconnect, Rejoin, and Reset buttons sit ABOVE the main menu.
+local menuCountLabel = Instance.new("TextLabel")
+menuCountLabel.Name = "MenuCountLabel"
+menuCountLabel.Position = UDim2.new(1, -140, 0, 0)
+menuCountLabel.Size = UDim2.fromOffset(98, 42)
+menuCountLabel.BackgroundTransparency = 1
+menuCountLabel.Text = "Items: 0"
+menuCountLabel.TextColor3 = WHITE
+menuCountLabel.Font = Enum.Font.Code
+menuCountLabel.TextSize = 12
+menuCountLabel.TextXAlignment = Enum.TextXAlignment.Right
+menuCountLabel.Parent = main
+
+-- Disconnect, Rejoin, and Reset sit above the main menu.
 local disconnectButton = Instance.new("TextButton")
 disconnectButton.Name = "DisconnectButton"
 disconnectButton.Size = UDim2.new(1/3, -13, 0, 30)
@@ -218,11 +307,9 @@ rejoinButton.TextSize = 12
 rejoinButton.ZIndex = 10
 rejoinButton.Parent = main
 rejoinButton.Activated:Connect(function()
-    local TeleportService = game:GetService("TeleportService")
-    TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
+    game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
 end)
 
-local getHumanoid -- Forward declaration used by the Reset button callback.
 local resetButton = Instance.new("TextButton")
 resetButton.Name = "ResetCharacterButton"
 resetButton.Size = UDim2.new(1/3, -13, 0, 30)
@@ -233,31 +320,108 @@ resetButton.ZIndex = 10
 resetButton.Parent = main
 resetButton.Activated:Connect(function()
     local humanoid = getHumanoid()
-    if humanoid then
-        humanoid.Health = 0
-    end
+    if humanoid then humanoid.Health = 0 end
 end)
 
-local list = Instance.new("ScrollingFrame")
-list.Name = "ButtonList"
-list.Position = UDim2.fromOffset(10, 52)
-list.Size = UDim2.new(1, -20, 1, -150)
-list.BackgroundTransparency = 1
-list.BorderSizePixel = 0
-list.ScrollBarThickness = 5
-list.ScrollBarImageColor3 = RED
-list.AutomaticCanvasSize = Enum.AutomaticSize.Y
-list.CanvasSize = UDim2.new()
-list.Parent = main
-local layout = Instance.new("UIListLayout")
-layout.Padding = UDim.new(0, 8)
-layout.SortOrder = Enum.SortOrder.LayoutOrder
-layout.Parent = list
+-- Tabs: a tab bar plus one scrolling page per tab.
+local TAB_NAMES = {"Movement", "Visuals", "Fun", "Scripts", "Menu"}
+
+local tabBar = Instance.new("Frame")
+tabBar.Name = "TabBar"
+tabBar.Position = UDim2.fromOffset(10, 48)
+tabBar.Size = UDim2.new(1, -20, 0, 32)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = main
+
+local tabArea = Instance.new("Frame")
+tabArea.Name = "TabArea"
+tabArea.Position = UDim2.fromOffset(10, 90)
+tabArea.Size = UDim2.new(1, -20, 1, -100)
+tabArea.BackgroundTransparency = 1
+tabArea.ClipsDescendants = true
+tabArea.Parent = main
+
+local tabCount = #TAB_NAMES
+local tabIndicator = Instance.new("Frame")
+tabIndicator.Name = "TabIndicator"
+tabIndicator.Size = UDim2.new(1 / tabCount, -4, 0, 3)
+tabIndicator.Position = UDim2.new(0, 2, 1, -3)
+tabIndicator.BackgroundColor3 = ACCENT
+tabIndicator.BorderSizePixel = 0
+tabIndicator.ZIndex = 3
+tabIndicator.Parent = tabBar
+
+local tabPages, tabButtons = {}, {}
+local activeTab = nil
+
+local function selectTab(name, instant)
+    if activeTab == name then return end
+    activeTab = name
+    for index, tabName in ipairs(TAB_NAMES) do
+        local page = tabPages[tabName]
+        local button = tabButtons[tabName]
+        local isActive = tabName == name
+        page.Visible = isActive
+        if isActive then
+            local indicatorPosition = UDim2.new((index - 1) / tabCount, 2, 1, -3)
+            if dynamicAnimations and not instant then
+                page.Position = UDim2.fromOffset(18, 0)
+                tween(page, 0.22, {Position = UDim2.fromOffset(0, 0)})
+                tween(tabIndicator, 0.22, {Position = indicatorPosition})
+            else
+                page.Position = UDim2.fromOffset(0, 0)
+                tabIndicator.Position = indicatorPosition
+            end
+        end
+        if instant then
+            button.TextTransparency = isActive and 0 or 0.5
+        else
+            quickTween(button, 0.15, {TextTransparency = isActive and 0 or 0.5})
+        end
+    end
+end
+
+for index, tabName in ipairs(TAB_NAMES) do
+    local page = Instance.new("ScrollingFrame")
+    page.Name = tabName .. "Page"
+    page.Size = UDim2.fromScale(1, 1)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 5
+    page.ScrollBarImageColor3 = RED
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new()
+    page.Visible = false
+    page.Parent = tabArea
+    local pageLayout = Instance.new("UIListLayout")
+    pageLayout.Padding = UDim.new(0, 8)
+    pageLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    pageLayout.Parent = page
+    tabPages[tabName] = page
+
+    local tabButton = Instance.new("TextButton")
+    tabButton.Name = tabName .. "Tab"
+    tabButton.Position = UDim2.new((index - 1) / tabCount, 2, 0, 0)
+    tabButton.Size = UDim2.new(1 / tabCount, -4, 1, -5)
+    styleButton(tabButton, tabName, WHITE)
+    tabButton.TextSize = 12
+    tabButton.Parent = tabBar
+    tabButtons[tabName] = tabButton
+    tabButton.Activated:Connect(function() selectTab(tabName) end)
+end
+
+local movementPage = tabPages.Movement
+local visualsPage = tabPages.Visuals
+local funPage = tabPages.Fun
+local scriptsPage = tabPages.Scripts
+local menuPage = tabPages.Menu
+local currentPage = movementPage -- addButton puts new buttons on this page
+selectTab("Movement", true)
 
 local creditsPage = Instance.new("Frame")
 creditsPage.Name = "CreditsPage"
 creditsPage.Position = UDim2.fromOffset(10, 52)
-creditsPage.Size = UDim2.new(1, -20, 1, -150)
+creditsPage.Size = UDim2.new(1, -20, 1, -62)
 creditsPage.BackgroundColor3 = BLACK
 creditsPage.Visible = false
 creditsPage.Parent = main
@@ -278,18 +442,12 @@ styleButton(backButton, "Back", RED)
 backButton.TextSize = 18
 backButton.Parent = creditsPage
 
-local function getCharacter() return player.Character end
-getHumanoid = function()
-    local character = getCharacter()
-    return character and character:FindFirstChildOfClass("Humanoid")
-end
-
 -- Leet Speak remembers each label's unmodified text.
 local leetEnabled = false
 local originalTexts = {}
 local function toLeet(text)
-    local replacements = {a="4",e="3",i="1",o="0",s="5",t="7",A="4",E="3",I="1",O="0",S="5",T="7"}
-    return text:gsub("[aAeEiIoOsStT]", replacements)
+    local replacements = {a="4", e="3", i="1", o="0", s="5", t="7", A="4", E="3", I="1", O="0", S="5", T="7"}
+    return (text:gsub("[aAeEiIoOsStT]", replacements))
 end
 local function rememberText(object)
     if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
@@ -298,26 +456,38 @@ local function rememberText(object)
 end
 local function updateLeet()
     for object, original in pairs(originalTexts) do
-        if object and object.Parent then object.Text = leetEnabled and toLeet(original) or original end
+        if object and object.Parent then
+            object.Text = leetEnabled and toLeet(original) or original
+        end
     end
+end
+local function setButtonText(button, text)
+    button.Text = text
+    originalTexts[button] = text
+    updateLeet()
 end
 local function addButton(label, callback)
     local button = Instance.new("TextButton")
     button.Name = (label:gsub("[^%w]", "")) .. "Button"
     button.Size = UDim2.new(1, -5, 0, 34)
     styleButton(button, label)
-    button.Parent = list
+    button.Parent = currentPage
     rememberText(button)
     button.Activated:Connect(function() callback(button) end)
     return button
 end
 
-closeButton.Activated:Connect(function() gui:Destroy() end)
+-- Credits page transitions.
 local creditsOpenSize = creditsPage.Size
+local function creditsShrunk()
+    return UDim2.new(creditsOpenSize.X.Scale * 0.92, creditsOpenSize.X.Offset * 0.92,
+                     creditsOpenSize.Y.Scale * 0.92, creditsOpenSize.Y.Offset * 0.92)
+end
 local function openCredits()
-    list.Visible = false
+    tabArea.Visible = false
+    tabBar.Visible = false
     creditsPage.Visible = true
-    creditsPage.Size = UDim2.new(creditsOpenSize.X.Scale * 0.92, creditsOpenSize.X.Offset * 0.92, creditsOpenSize.Y.Scale * 0.92, creditsOpenSize.Y.Offset * 0.92)
+    creditsPage.Size = creditsShrunk()
     creditsPage.BackgroundTransparency = 0.3
     creditsText.TextTransparency = 1
     backButton.TextTransparency = 1
@@ -334,8 +504,7 @@ local function openCredits()
 end
 local function closeCredits()
     if dynamicAnimations then
-        local target = UDim2.new(creditsOpenSize.X.Scale * 0.92, creditsOpenSize.X.Offset * 0.92, creditsOpenSize.Y.Scale * 0.92, creditsOpenSize.Y.Offset * 0.92)
-        tween(creditsPage, 0.16, {Size = target, BackgroundTransparency = 0.3}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+        tween(creditsPage, 0.16, {Size = creditsShrunk(), BackgroundTransparency = 0.3}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
         tween(creditsText, 0.12, {TextTransparency = 1})
         tween(backButton, 0.12, {TextTransparency = 1})
         task.delay(0.17, function()
@@ -343,225 +512,20 @@ local function closeCredits()
                 creditsPage.Visible = false
                 creditsPage.Size = creditsOpenSize
                 creditsPage.BackgroundTransparency = 0
-                list.Visible = true
+                tabArea.Visible = true; tabBar.Visible = true
             end
         end)
     else
         creditsPage.Visible = false
-        list.Visible = true
+        tabArea.Visible = true; tabBar.Visible = true
     end
 end
 backButton.Activated:Connect(closeCredits)
 
--- Settings window and the actual Dynamic Animations toggle.
-local settingsFrame, settingsHeader, settingsClose = makeWindow("SettingsWindow", "D3rp Client - Settings", UDim2.fromOffset(360, 280), UDim2.new(0.5, 185, 0.5, -140), gui)
-settingsFrame.Visible = false
-makeDraggable(settingsFrame, settingsHeader)
-local settingsBody = Instance.new("ScrollingFrame")
-settingsBody.Name = "SettingsScrollingFrame"
-settingsBody.Position = UDim2.fromOffset(10, 55)
-settingsBody.Size = UDim2.new(1, -20, 1, -65)
-settingsBody.BackgroundTransparency = 1
-settingsBody.BorderSizePixel = 0
-settingsBody.ScrollBarThickness = 6
-settingsBody.ScrollBarImageColor3 = RED
-settingsBody.ScrollingDirection = Enum.ScrollingDirection.Y
-settingsBody.ScrollingEnabled = true
-settingsBody.Active = true
-settingsBody.ClipsDescendants = true
--- The content is positioned manually, so use an explicit canvas height.
--- This makes the Settings controls scroll even when the window is small.
-settingsBody.AutomaticCanvasSize = Enum.AutomaticSize.None
-settingsBody.CanvasSize = UDim2.new(0, 0, 0, 735)
-settingsBody.Parent = settingsFrame
-
--- Theme presets recolor the interface outlines and text without rebuilding the menu.
-local themeTitle = Instance.new("TextLabel")
-themeTitle.Name = "ThemeTitle"
-themeTitle.Position = UDim2.fromOffset(0, 560)
-themeTitle.Size = UDim2.new(1, 0, 0, 24)
-themeTitle.BackgroundTransparency = 1
-themeTitle.Text = "Interface Theme"
-themeTitle.TextColor3 = THEME_TEXT
-themeTitle.Font = Enum.Font.Code
-themeTitle.TextSize = 16
-themeTitle.TextXAlignment = Enum.TextXAlignment.Left
-themeTitle.Parent = settingsBody
-
-local themePresets = {
-    {name = "Red", color = Color3.fromRGB(255, 0, 0)},
-    {name = "Purple", color = Color3.fromRGB(180, 80, 255)},
-    {name = "Blue", color = Color3.fromRGB(55, 145, 255)},
-    {name = "Green", color = Color3.fromRGB(50, 220, 120)},
-    {name = "Gold", color = Color3.fromRGB(255, 195, 45)},
-    {name = "Cyan", color = Color3.fromRGB(45, 220, 235)},
-}
-local function applyTheme(color)
-    ACCENT = color
-    THEME_TEXT = color
-    for _, object in ipairs(gui:GetDescendants()) do
-        if object:IsA("UIStroke") and object.Name == "BrightRedOutline" then
-            object.Color = color
-        elseif object:IsA("GuiObject") and object.BorderSizePixel > 0 then
-            object.BorderColor3 = color
-        end
-        if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
-            object.TextColor3 = color
-        end
-        if object:IsA("ScrollingFrame") then
-            object.ScrollBarImageColor3 = color
-        end
-    end
-end
-for index, preset in ipairs(themePresets) do
-    local themeButton = Instance.new("TextButton")
-    themeButton.Name = preset.name .. "ThemeButton"
-    local column = (index - 1) % 2
-    local row = math.floor((index - 1) / 2)
-    themeButton.Position = UDim2.fromOffset(column * 166, 590 + row * 40)
-    themeButton.Size = UDim2.new(0.5, -5, 0, 34)
-    themeButton.BackgroundColor3 = BLACK
-    themeButton.BorderSizePixel = 1
-    themeButton.BorderColor3 = preset.color
-    themeButton.Text = preset.name
-    themeButton.TextColor3 = preset.color
-    themeButton.Font = Enum.Font.Code
-    themeButton.TextSize = 15
-    themeButton.AutoButtonColor = false
-    themeButton.Parent = settingsBody
-    addDoubleOutline(themeButton, 1)
-    themeButton.Activated:Connect(function()
-        applyTheme(preset.color)
-    end)
-end
-
-local dynamicButton = Instance.new("TextButton")
-dynamicButton.Size = UDim2.new(1, 0, 0, 42)
-styleButton(dynamicButton, "Enable Dynamic animations: ON")
-dynamicButton.TextWrapped = true
-dynamicButton.Parent = settingsBody
-local settingsHint = Instance.new("TextLabel")
-settingsHint.Position = UDim2.fromOffset(0, 46)
-settingsHint.Size = UDim2.new(1, 0, 0, 42)
-settingsHint.BackgroundTransparency = 1
-settingsHint.Text = "Smooth dragging and window transitions.\nUtility controls are managed below."
-settingsHint.TextColor3 = WHITE
-settingsHint.Font = Enum.Font.Code
-settingsHint.TextSize = 14
-settingsHint.TextWrapped = true
-settingsHint.Parent = settingsBody
-
--- User-configurable maximum for the Walk Speed slider.
-local maxSpeedLabel = Instance.new("TextLabel")
-maxSpeedLabel.Name = "MaxWalkSpeedLabel"
-maxSpeedLabel.Position = UDim2.fromOffset(0, 322)
-maxSpeedLabel.ZIndex = 5
-maxSpeedLabel.Size = UDim2.new(1, 0, 0, 22)
-maxSpeedLabel.BackgroundTransparency = 1
-maxSpeedLabel.Text = "Set Max Walk Speed (1–10000)"
-maxSpeedLabel.TextColor3 = WHITE
-maxSpeedLabel.Font = Enum.Font.Code
-maxSpeedLabel.TextSize = 14
-maxSpeedLabel.TextXAlignment = Enum.TextXAlignment.Left
-maxSpeedLabel.Parent = settingsBody
-
-local maxSpeedInput = Instance.new("TextBox")
-maxSpeedInput.Name = "MaxWalkSpeedInput"
-maxSpeedInput.Position = UDim2.fromOffset(0, 347)
-maxSpeedInput.ZIndex = 5
-maxSpeedInput.Size = UDim2.new(1, 0, 0, 32)
-maxSpeedInput.BackgroundColor3 = BLACK
-maxSpeedInput.BorderColor3 = RED
-maxSpeedInput.BorderSizePixel = 1
-maxSpeedInput.TextColor3 = WHITE
-maxSpeedInput.PlaceholderColor3 = Color3.fromRGB(180, 180, 180)
-maxSpeedInput.PlaceholderText = "Type maximum walk speed"
-maxSpeedInput.Text = tostring(maxWalkSpeed)
-maxSpeedInput.ClearTextOnFocus = false
-maxSpeedInput.Font = Enum.Font.Code
-maxSpeedInput.TextSize = 15
-maxSpeedInput.Parent = settingsBody
-addDoubleOutline(maxSpeedInput, 1).Parent = maxSpeedInput
-for _, child in ipairs(maxSpeedInput:GetChildren()) do
-    if child:IsA("UIStroke") then child.ZIndex = 5 end
-end
-
-local applyMaxSpeedButton = Instance.new("TextButton")
-applyMaxSpeedButton.Name = "ApplyMaxWalkSpeedButton"
-applyMaxSpeedButton.Position = UDim2.fromOffset(0, 385)
-applyMaxSpeedButton.ZIndex = 5
-applyMaxSpeedButton.Size = UDim2.new(1, 0, 0, 32)
-styleButton(applyMaxSpeedButton, "Apply Max Walk Speed")
-applyMaxSpeedButton.Parent = settingsBody
-applyMaxSpeedButton.Activated:Connect(function()
-    local number = tonumber(maxSpeedInput.Text)
-    if not number or number ~= number then
-        maxSpeedLabel.Text = "Enter a valid number from 1 to 10000"
-        return
-    end
-    maxWalkSpeed = math.clamp(math.floor(number + 0.5), 1, 10000)
-    maxSpeedInput.Text = tostring(maxWalkSpeed)
-    maxSpeedLabel.Text = "Max Walk Speed: " .. tostring(maxWalkSpeed)
-    if walkSpeed > maxWalkSpeed then setWalkSpeedSlider(maxWalkSpeed) else setWalkSpeedSlider(walkSpeed) end
-end)
-
--- Custom keybind for hiding/showing the main GUI (defaults to Q).
-local hideKeyHint = Instance.new("TextLabel")
-hideKeyHint.Name = "HideKeybindHint"
-hideKeyHint.Position = UDim2.fromOffset(0, 435)
-hideKeyHint.Size = UDim2.new(1, 0, 0, 22)
-hideKeyHint.BackgroundTransparency = 1
-hideKeyHint.Text = "Hide/Show keybind (current: Q)"
-hideKeyHint.TextColor3 = WHITE
-hideKeyHint.Font = Enum.Font.Code
-hideKeyHint.TextSize = 14
-hideKeyHint.TextXAlignment = Enum.TextXAlignment.Left
-hideKeyHint.Parent = settingsBody
-
-local hideKeyInput = Instance.new("TextBox")
-hideKeyInput.Name = "HideKeybindInput"
-hideKeyInput.Position = UDim2.fromOffset(0, 460)
-hideKeyInput.Size = UDim2.new(1, 0, 0, 32)
-hideKeyInput.BackgroundColor3 = BLACK
-hideKeyInput.BorderColor3 = RED
-hideKeyInput.BorderSizePixel = 1
-hideKeyInput.TextColor3 = WHITE
-hideKeyInput.PlaceholderColor3 = Color3.fromRGB(180, 180, 180)
-hideKeyInput.PlaceholderText = "Type a key, e.g. Q, G, F"
-hideKeyInput.Text = ""
-hideKeyInput.ClearTextOnFocus = false
-hideKeyInput.Font = Enum.Font.Code
-hideKeyInput.TextSize = 15
-hideKeyInput.Parent = settingsBody
-addDoubleOutline(hideKeyInput, 1)
-
-local setHideKeyButton = Instance.new("TextButton")
-setHideKeyButton.Name = "SetHideKeybindButton"
-setHideKeyButton.Position = UDim2.fromOffset(0, 498)
-setHideKeyButton.Size = UDim2.new(1, 0, 0, 32)
-styleButton(setHideKeyButton, "Set Hide Keybind")
-setHideKeyButton.Parent = settingsBody
-setHideKeyButton.Activated:Connect(function()
-    local typedKey = string.upper((hideKeyInput.Text or ""):gsub("%s+", ""))
-    local keyCode = Enum.KeyCode[typedKey]
-    if not keyCode or keyCode == Enum.KeyCode.Unknown then
-        hideKeyHint.Text = "Invalid key. Try Q, G, F, Space, etc."
-        return
-    end
-    hideKeyCode = keyCode
-    hideKeyHint.Text = "Hide/Show keybind (current: " .. typedKey .. ")"
-end)
-
-dynamicButton.Activated:Connect(function()
-    dynamicAnimations = not dynamicAnimations
-    dynamicButton.Text = "Enable Dynamic animations: " .. (dynamicAnimations and "ON" or "OFF")
-    originalTexts[dynamicButton] = dynamicButton.Text
-    updateLeet()
-end)
-settingsClose.Activated:Connect(function() animateWindow(settingsFrame, false) end)
-
--- Flight
-local flying, flySpeed = false, 50
+------------------------------------------------------------------
+-- FLIGHT (velocity eases in and out for smoother movement)
+------------------------------------------------------------------
+local flying = false
 local flyConnection, flyAttachment, flyVelocity, flyOrientation
 local function stopFly()
     flying = false
@@ -575,8 +539,10 @@ local function startFly()
     local root = character and character:FindFirstChild("HumanoidRootPart")
     local humanoid = getHumanoid()
     if not root or not humanoid then return false end
-    stopFly(); flying = true
-    flyAttachment = Instance.new("Attachment"); flyAttachment.Parent = root
+    stopFly()
+    flying = true
+    flyAttachment = Instance.new("Attachment")
+    flyAttachment.Parent = root
     flyVelocity = Instance.new("LinearVelocity")
     flyVelocity.Attachment0 = flyAttachment
     flyVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
@@ -588,7 +554,7 @@ local function startFly()
     flyOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
     flyOrientation.Responsiveness = 15
     flyOrientation.Parent = root
-    flyConnection = RunService.RenderStepped:Connect(function()
+    flyConnection = RunService.RenderStepped:Connect(function(dt)
         if not flying or not root.Parent then stopFly(); return end
         local camera = workspace.CurrentCamera
         if not camera then return end
@@ -599,17 +565,24 @@ local function startFly()
         if UIS:IsKeyDown(Enum.KeyCode.A) then direction -= camera.CFrame.RightVector end
         if UIS:IsKeyDown(Enum.KeyCode.Space) then direction += Vector3.yAxis end
         if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then direction -= Vector3.yAxis end
-        flyVelocity.VectorVelocity = direction.Magnitude > 0 and direction.Unit * flySpeed or Vector3.zero
+        local target = direction.Magnitude > 0 and direction.Unit * flySpeed or Vector3.zero
+        flyVelocity.VectorVelocity = flyVelocity.VectorVelocity:Lerp(target, 1 - math.exp(-dt * 12))
         flyOrientation.CFrame = camera.CFrame.Rotation
     end)
     return true
 end
-local function toggleFly(button)
-    if flying then stopFly(); button.Text = "Fly: OFF" else if startFly() then button.Text = "Fly: ON" end end
-    originalTexts[button] = button.Text; updateLeet()
-end
+addButton("Fly: OFF", function(button)
+    if flying then
+        stopFly()
+        setButtonText(button, "Fly: OFF")
+    elseif startFly() then
+        setButtonText(button, "Fly: ON")
+    end
+end)
 
--- Noclip
+------------------------------------------------------------------
+-- NOCLIP
+------------------------------------------------------------------
 local noclipEnabled, noclipConnection = false, nil
 local function setNoclip(enabled)
     noclipEnabled = enabled
@@ -618,7 +591,9 @@ local function setNoclip(enabled)
         noclipConnection = RunService.Stepped:Connect(function()
             local character = player.Character
             if not character then return end
-            for _, part in ipairs(character:GetDescendants()) do if part:IsA("BasePart") then part.CanCollide = false end end
+            for _, part in ipairs(character:GetDescendants()) do
+                if part:IsA("BasePart") then part.CanCollide = false end
+            end
         end)
     else
         local character = player.Character
@@ -630,13 +605,57 @@ local function setNoclip(enabled)
     end
 end
 addButton("Noclip: OFF", function(button)
-    setNoclip(not noclipEnabled); button.Text = noclipEnabled and "Noclip: ON" or "Noclip: OFF"
-    originalTexts[button] = button.Text; updateLeet()
+    setNoclip(not noclipEnabled)
+    setButtonText(button, noclipEnabled and "Noclip: ON" or "Noclip: OFF")
 end)
 
--- ESP
+------------------------------------------------------------------
+-- INVISIBLE (client-side: only you see the change; other players still see you)
+------------------------------------------------------------------
+local invisibleEnabled = false
+local invisibleOriginals = {}
+local invisibleConnection
+
+local function hidePart(object)
+    if object:IsA("BasePart") or object:IsA("Decal") then
+        if object.Name == "HumanoidRootPart" then return end
+        if invisibleOriginals[object] == nil then invisibleOriginals[object] = object.Transparency end
+        object.Transparency = 1
+    end
+end
+local function clearInvisible()
+    if invisibleConnection then invisibleConnection:Disconnect(); invisibleConnection = nil end
+    for object, original in pairs(invisibleOriginals) do
+        if object.Parent then object.Transparency = original end
+        invisibleOriginals[object] = nil
+    end
+end
+local function applyInvisible(character)
+    for _, descendant in ipairs(character:GetDescendants()) do hidePart(descendant) end
+    -- Catches accessories, tools, and parts that load in after spawning.
+    invisibleConnection = character.DescendantAdded:Connect(function(descendant)
+        if invisibleEnabled then hidePart(descendant) end
+    end)
+end
+local function setInvisible(enabled)
+    invisibleEnabled = enabled
+    clearInvisible()
+    if enabled and player.Character then applyInvisible(player.Character) end
+end
+currentPage = visualsPage
+addButton("Invisible: OFF", function(button)
+    setInvisible(not invisibleEnabled)
+    setButtonText(button, invisibleEnabled and "Invisible: ON" or "Invisible: OFF")
+end)
+
+------------------------------------------------------------------
+-- PLAYER ESP
+------------------------------------------------------------------
+do
 local espEnabled = false
-local espFolder = Instance.new("Folder"); espFolder.Name = "D3rpESP"; espFolder.Parent = gui
+local espFolder = Instance.new("Folder")
+espFolder.Name = "D3rpESP"
+espFolder.Parent = gui
 local highlights = {}
 local function removeESP(target)
     if highlights[target] then highlights[target]:Destroy(); highlights[target] = nil end
@@ -645,30 +664,45 @@ local function addESP(target)
     if target == player or not target.Character then return end
     removeESP(target)
     local highlight = Instance.new("Highlight")
-    highlight.Name = "D3rpESPHighlight"; highlight.Adornee = target.Character
-    highlight.FillColor = RED; highlight.OutlineColor = Color3.fromRGB(255, 40, 40)
-    highlight.FillTransparency = 0.5; highlight.OutlineTransparency = 0
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; highlight.Parent = espFolder
+    highlight.Name = "D3rpESPHighlight"
+    highlight.Adornee = target.Character
+    highlight.FillColor = RED
+    highlight.OutlineColor = Color3.fromRGB(255, 40, 40)
+    highlight.FillTransparency = 0.5
+    highlight.OutlineTransparency = 0
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = espFolder
     highlights[target] = highlight
 end
 local function refreshESP()
-    for _, target in ipairs(Players:GetPlayers()) do if target ~= player then if espEnabled then addESP(target) else removeESP(target) end end end
+    for _, target in ipairs(Players:GetPlayers()) do
+        if target ~= player then
+            if espEnabled then addESP(target) else removeESP(target) end
+        end
+    end
 end
 local function setupESPPlayer(target)
-    target.CharacterAdded:Connect(function() if espEnabled then task.wait(0.5); addESP(target) end end)
+    track(target.CharacterAdded:Connect(function()
+        if espEnabled then task.wait(0.5); addESP(target) end
+    end))
 end
 for _, target in ipairs(Players:GetPlayers()) do setupESPPlayer(target) end
-Players.PlayerAdded:Connect(function(target) setupESPPlayer(target); if espEnabled then task.wait(0.5); addESP(target) end end)
-Players.PlayerRemoving:Connect(removeESP)
+track(Players.PlayerAdded:Connect(function(target)
+    setupESPPlayer(target)
+    if espEnabled then task.wait(0.5); addESP(target) end
+end))
+track(Players.PlayerRemoving:Connect(removeESP))
 addButton("ESP: OFF", function(button)
-    espEnabled = not espEnabled; button.Text = espEnabled and "ESP: ON" or "ESP: OFF"; refreshESP()
-    originalTexts[button] = button.Text; updateLeet()
+    espEnabled = not espEnabled
+    setButtonText(button, espEnabled and "ESP: ON" or "ESP: OFF")
+    refreshESP()
 end)
+end
 
-
--- Item ESP: highlights pickup-like objects red and watches Workspace for new items.
--- Roblox games organize items differently, so this detects Tools and Models/parts
--- whose names suggest they are pickups, weapons, consumables, or other inventory items.
+------------------------------------------------------------------
+-- ITEM ESP
+------------------------------------------------------------------
+do
 local itemESPEnabled = false
 local itemESPFolder = Instance.new("Folder")
 itemESPFolder.Name = "D3rpItemESP"
@@ -678,7 +712,7 @@ local itemKeywords = {
     "item", "tool", "pickup", "pick up", "weapon", "sword", "knife",
     "gun", "ammo", "medkit", "med kit", "health", "bandage", "key",
     "coin", "gem", "collectible", "loot", "battery", "flashlight",
-    "food", "drink", "potion", "artifact", "drop"
+    "food", "drink", "potion", "artifact", "drop",
 }
 local function looksLikeItem(instance)
     if not instance or not instance:IsDescendantOf(workspace) then return false end
@@ -688,7 +722,6 @@ local function looksLikeItem(instance)
     for _, keyword in ipairs(itemKeywords) do
         if string.find(lowerName, keyword, 1, true) then return true end
     end
-    -- A named Model that contains a Tool is also a likely item container.
     if instance:IsA("Model") then
         for _, descendant in ipairs(instance:GetDescendants()) do
             if descendant:IsA("Tool") then return true end
@@ -725,43 +758,40 @@ local function clearItemESP()
         itemHighlights[target] = nil
     end
 end
-workspace.DescendantAdded:Connect(function(instance)
+track(workspace.DescendantAdded:Connect(function(instance)
     if not itemESPEnabled then return end
     task.defer(function()
         if itemESPEnabled and instance.Parent then
             addItemHighlight(instance)
-            -- Newly inserted Models may receive their parts a moment later.
             if instance:IsA("Model") then
                 for _, descendant in ipairs(instance:GetDescendants()) do addItemHighlight(descendant) end
             end
         end
     end)
-end)
-workspace.DescendantRemoving:Connect(function(instance)
-    removeItemHighlight(instance)
-end)
+end))
+track(workspace.DescendantRemoving:Connect(removeItemHighlight))
 addButton("Item ESP: OFF", function(button)
     itemESPEnabled = not itemESPEnabled
-    button.Text = itemESPEnabled and "Item ESP: ON" or "Item ESP: OFF"
+    setButtonText(button, itemESPEnabled and "Item ESP: ON" or "Item ESP: OFF")
     if itemESPEnabled then scanItemESP() else clearItemESP() end
-    originalTexts[button] = button.Text
-    updateLeet()
 end)
+end
 
--- Movement
-local walkSpeed, jumpPower, infiniteJump = 16, 50, false
-addButton("Fly: OFF", toggleFly)
+currentPage = menuPage
 addButton("Credits", openCredits)
+currentPage = movementPage
 
--- Draggable movement sliders (0-200), styled to match the black/red menu.
+------------------------------------------------------------------
+-- MOVEMENT SLIDERS
+------------------------------------------------------------------
 local function addMovementSlider(labelText, initialValue, onValueChanged, getMaxValue)
     local row = Instance.new("Frame")
-    row.Name = labelText:gsub("%W", "") .. "SliderRow"
+    row.Name = (labelText:gsub("%W", "")) .. "SliderRow"
     row.Size = UDim2.new(1, -5, 0, 58)
     row.BackgroundColor3 = BLACK
     row.BorderSizePixel = 1
     row.BorderColor3 = RED
-    row.Parent = list
+    row.Parent = movementPage
     addDoubleOutline(row, 1)
 
     local label = Instance.new("TextLabel")
@@ -773,12 +803,13 @@ local function addMovementSlider(labelText, initialValue, onValueChanged, getMax
     label.Font = Enum.Font.Code
     label.TextSize = 14
     label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Text = labelText
     label.Parent = row
 
     local valueLabel = Instance.new("TextLabel")
     valueLabel.Name = "SliderValue"
-    valueLabel.Position = UDim2.new(1, -48, 0, 2)
-    valueLabel.Size = UDim2.fromOffset(40, 22)
+    valueLabel.Position = UDim2.new(1, -58, 0, 2)
+    valueLabel.Size = UDim2.fromOffset(50, 22)
     valueLabel.BackgroundTransparency = 1
     valueLabel.TextColor3 = RED
     valueLabel.Font = Enum.Font.Code
@@ -798,11 +829,12 @@ local function addMovementSlider(labelText, initialValue, onValueChanged, getMax
     bar.Parent = row
     addDoubleOutline(bar, 1)
 
-    local fill = Instance.new("Frame")
-    fill.Name = "SliderFill"
     local function maxValue()
         return getMaxValue and getMaxValue() or 200
     end
+
+    local fill = Instance.new("Frame")
+    fill.Name = "SliderFill"
     fill.Size = UDim2.new(math.clamp(initialValue / maxValue(), 0, 1), 0, 1, 0)
     fill.BackgroundColor3 = RED
     fill.BorderSizePixel = 0
@@ -813,8 +845,12 @@ local function addMovementSlider(labelText, initialValue, onValueChanged, getMax
     local function setValue(nextValue)
         local maximum = maxValue()
         value = math.clamp(math.floor(nextValue + 0.5), 0, maximum)
-        fill.Size = UDim2.new(value / maximum, 0, 1, 0)
-        label.Text = labelText
+        local fraction = value / maximum
+        if dynamicAnimations then
+            tween(fill, 0.08, {Size = UDim2.new(fraction, 0, 1, 0)}, Enum.EasingStyle.Quad)
+        else
+            fill.Size = UDim2.new(fraction, 0, 1, 0)
+        end
         valueLabel.Text = tostring(value)
         onValueChanged(value)
     end
@@ -823,151 +859,197 @@ local function addMovementSlider(labelText, initialValue, onValueChanged, getMax
         local ratio = math.clamp((input.Position.X - bar.AbsolutePosition.X) / width, 0, 1)
         setValue(ratio * maxValue())
     end
-    label.Text = labelText
     valueLabel.Text = tostring(value)
+
     bar.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             setFromInput(input)
         end
     end)
-    UIS.InputChanged:Connect(function(input)
+    track(UIS.InputChanged:Connect(function(input)
         if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             setFromInput(input)
         end
-    end)
-    UIS.InputEnded:Connect(function(input)
+    end))
+    track(UIS.InputEnded:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
         end
-    end)
+    end))
     return setValue
 end
 
-local maxWalkSpeed = 200
-local setWalkSpeedSlider = addMovementSlider("Walk Speed", walkSpeed, function(value)
+setWalkSpeedSlider = addMovementSlider("Walk Speed", walkSpeed, function(value)
     walkSpeed = value
     local humanoid = getHumanoid()
     if humanoid then humanoid.WalkSpeed = walkSpeed end
 end, function() return maxWalkSpeed end)
-local setJumpPowerSlider = addMovementSlider("Jump Power", jumpPower, function(value)
+
+setJumpPowerSlider = addMovementSlider("Jump Power", jumpPower, function(value)
     jumpPower = value
     local humanoid = getHumanoid()
     if humanoid then humanoid.UseJumpPower = true; humanoid.JumpPower = jumpPower end
 end)
+
 addButton("Infinite Jump: OFF", function(button)
-    infiniteJump = not infiniteJump; button.Text = infiniteJump and "Infinite Jump: ON" or "Infinite Jump: OFF"
-    originalTexts[button] = button.Text; updateLeet()
+    infiniteJump = not infiniteJump
+    setButtonText(button, infiniteJump and "Infinite Jump: ON" or "Infinite Jump: OFF")
 end)
-UIS.JumpRequest:Connect(function()
+track(UIS.JumpRequest:Connect(function()
     if not infiniteJump then return end
-    local humanoid = getHumanoid(); if humanoid and humanoid.Health > 0 then humanoid:ChangeState(Enum.HumanoidStateType.Jumping) end
-end)
-addButton("Reset Movement", function()
-    walkSpeed, jumpPower = 16, 50
-    setWalkSpeedSlider(walkSpeed)
-    setJumpPowerSlider(jumpPower)
     local humanoid = getHumanoid()
-    if humanoid then humanoid.WalkSpeed = walkSpeed; humanoid.UseJumpPower = true; humanoid.JumpPower = jumpPower end
-    updateLeet()
+    if humanoid and humanoid.Health > 0 then humanoid:ChangeState(Enum.HumanoidStateType.Jumping) end
+end))
+
+addButton("Reset Movement", function()
+    setWalkSpeedSlider(16)
+    setJumpPowerSlider(50)
 end)
 
+-- Click teleport
+local clickTeleportEnabled = false
+addButton("Click TP: OFF", function(button)
+    clickTeleportEnabled = not clickTeleportEnabled
+    setButtonText(button, clickTeleportEnabled and "Click TP: ON" or "Click TP: OFF")
+end)
+track(UIS.InputBegan:Connect(function(input, processed)
+    if processed or not clickTeleportEnabled then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if mouse.Target and root then
+        root.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 4, 0))
+    end
+end))
+
+-- Leet Speak toggle
 local leetButton = Instance.new("TextButton")
-leetButton.Name = "LeetSpeakButton"; leetButton.Size = UDim2.fromOffset(125, 42)
-leetButton.Position = UDim2.new(1, -135, 0.5, -21); styleButton(leetButton, "Enable Leet Speak", RED)
-leetButton.TextWrapped = true; leetButton.Parent = gui; rememberText(leetButton)
+leetButton.Name = "LeetSpeakButton"
+leetButton.Size = UDim2.fromOffset(125, 42)
+leetButton.Position = UDim2.new(1, -135, 0.5, -21)
+styleButton(leetButton, "Enable Leet Speak", RED)
+leetButton.TextWrapped = true
+leetButton.Parent = gui
+rememberText(leetButton)
 leetButton.Activated:Connect(function()
     leetEnabled = not leetEnabled
     originalTexts[leetButton] = leetEnabled and "Disable Leet Speak" or "Enable Leet Speak"
     updateLeet()
 end)
 
--- Hide/show controls and keyboard shortcut.
-local mainHidden = false
-local mainHideButton = Instance.new("TextButton")
-mainHideButton.Name = "MainHideButton"; mainHideButton.Size = UDim2.new(1, -20, 0, 30)
-mainHideButton.Position = UDim2.new(0, 10, 1, -85); styleButton(mainHideButton, "Hide GUI", WHITE); mainHideButton.Parent = main
+------------------------------------------------------------------
+-- HIDE / SHOW
+------------------------------------------------------------------
 local showMainButton = Instance.new("TextButton")
-showMainButton.Name = "ShowMainButton"; showMainButton.Size = UDim2.fromOffset(110, 35)
-showMainButton.Position = UDim2.new(0, 15, 0.5, 0); styleButton(showMainButton, "Show GUI", WHITE)
-showMainButton.Visible = false; showMainButton.Parent = gui
+showMainButton.Name = "ShowMainButton"
+showMainButton.Size = UDim2.fromOffset(110, 35)
+showMainButton.Position = UDim2.new(0, 15, 0.5, 0)
+styleButton(showMainButton, "Show GUI", WHITE)
+showMainButton.Visible = false
+showMainButton.Parent = gui
+
 local function hideMain()
     if mainHidden then return end
     mainHidden = true
     animateWindow(main, false)
-    if dynamicAnimations then task.delay(0.17, function() if showMainButton.Parent then showMainButton.Visible = true end end) else showMainButton.Visible = true end
+    if dynamicAnimations then
+        task.delay(0.2, function()
+            if mainHidden and showMainButton.Parent then showMainButton.Visible = true end
+        end)
+    else
+        showMainButton.Visible = true
+    end
 end
 local function showMain()
-    mainHidden = false; showMainButton.Visible = false; animateWindow(main, true)
+    if not mainHidden then return end
+    mainHidden = false
+    showMainButton.Visible = false
+    animateWindow(main, true)
 end
-mainHideButton.Activated:Connect(hideMain)
 showMainButton.Activated:Connect(showMain)
+currentPage = menuPage
 addButton("Hide GUI (Q)", hideMain)
 
--- Hubs window
+------------------------------------------------------------------
+-- HUBS WINDOW
+------------------------------------------------------------------
 local hubsGui = Instance.new("ScreenGui")
-hubsGui.Name = "D3rpHubsGui"; hubsGui.ResetOnSpawn = false; hubsGui.DisplayOrder = 10; hubsGui.Parent = playerGui
+hubsGui.Name = "D3rpHubsGui"
+hubsGui.ResetOnSpawn = false
+hubsGui.DisplayOrder = 10
+hubsGui.Parent = playerGui
+table.insert(extraGuis, hubsGui)
+
 local hubsFrame, hubsHeader, closeHubs = makeWindow("HubsFrame", "D3rp Client - Hubs", UDim2.fromOffset(300, 250), UDim2.new(0.5, -150, 0.5, -125), hubsGui)
 makeDraggable(hubsFrame, hubsHeader)
 hubsFrame.Visible = false
 closeHubs.Activated:Connect(function() animateWindow(hubsFrame, false) end)
+
 local hubList = Instance.new("ScrollingFrame")
-hubList.Size = UDim2.new(1, -20, 1, -60); hubList.Position = UDim2.fromOffset(10, 50)
-hubList.BackgroundTransparency = 1; hubList.BorderSizePixel = 0; hubList.ScrollBarThickness = 4
-hubList.ScrollBarImageColor3 = RED; hubList.AutomaticCanvasSize = Enum.AutomaticSize.Y; hubList.CanvasSize = UDim2.new(); hubList.Parent = hubsFrame
-local hubLayout = Instance.new("UIListLayout"); hubLayout.Padding = UDim.new(0, 5); hubLayout.SortOrder = Enum.SortOrder.LayoutOrder; hubLayout.Parent = hubList
+hubList.Size = UDim2.new(1, -20, 1, -60)
+hubList.Position = UDim2.fromOffset(10, 50)
+hubList.BackgroundTransparency = 1
+hubList.BorderSizePixel = 0
+hubList.ScrollBarThickness = 4
+hubList.ScrollBarImageColor3 = RED
+hubList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+hubList.CanvasSize = UDim2.new()
+hubList.Parent = hubsFrame
+local hubLayout = Instance.new("UIListLayout")
+hubLayout.Padding = UDim.new(0, 5)
+hubLayout.SortOrder = Enum.SortOrder.LayoutOrder
+hubLayout.Parent = hubList
+
+local function runRemote(label, url)
+    local success, err = pcall(function()
+        loadstring(game:HttpGet(url))()
+    end)
+    if not success then
+        warn("Failed to load " .. label .. ": " .. tostring(err))
+    end
+end
+
 local function addHub(hubName, callback)
-    local button = Instance.new("TextButton"); button.Size = UDim2.new(1, -5, 0, 35); styleButton(button, hubName); button.Parent = hubList
-    button.Activated:Connect(callback); return button
+    local button = Instance.new("TextButton")
+    button.Size = UDim2.new(1, -5, 0, 35)
+    styleButton(button, hubName)
+    button.Parent = hubList
+    button.Activated:Connect(callback)
+    return button
 end
 addHub("Infinite Yield", function()
-    local success, err = pcall(function()
-        loadstring(game:HttpGet('https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source'))()
-    end)
-    if not success then
-        warn("Failed to load Infinite Yield: " .. tostring(err))
-    end
+    runRemote("Infinite Yield", "https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source")
 end)
 addHub("AirHub", function()
-    local success, err = pcall(function()
-        loadstring(game:HttpGet("https://raw.githubusercontent.com/Exunys/AirHub/main/AirHub.lua"))()
-    end)
-    if not success then
-        warn("Failed to load AirHub: " .. tostring(err))
-    end
+    runRemote("AirHub", "https://raw.githubusercontent.com/Exunys/AirHub/main/AirHub.lua")
 end)
--- Track Touch Fling GUI instances created from this button.
-local touchFlingGuis = {}
 
+currentPage = funPage
+-- Touch Fling
+local touchFlingGuis = {}
+local function isTouchFlingName(name)
+    name = name:lower()
+    return name:find("touchfling", 1, true) or name:find("touch_fling", 1, true) or name:find("touch fling", 1, true)
+end
 local function destroyTouchFlingGuis()
     for _, instance in ipairs(touchFlingGuis) do
-        if instance and instance.Parent then
-            instance:Destroy()
-        end
+        if instance and instance.Parent then instance:Destroy() end
     end
     table.clear(touchFlingGuis)
-
-    -- Also clean up matching GUI instances if the script was loaded outside this button.
     for _, container in ipairs({playerGui, game:GetService("CoreGui")}) do
         local ok, descendants = pcall(function() return container:GetDescendants() end)
         if ok then
             for _, object in ipairs(descendants) do
-                if object:IsA("ScreenGui") and (
-                    object.Name:lower():find("touchfling", 1, true)
-                    or object.Name:lower():find("touch_fling", 1, true)
-                    or object.Name:lower():find("touch fling", 1, true)
-                ) then
+                if object:IsA("ScreenGui") and isTouchFlingName(object.Name) then
                     pcall(function() object:Destroy() end)
                 end
             end
         end
     end
 end
-
 addButton("Touch Fling", function()
-    -- Remove a previous copy before spawning a fresh one.
     destroyTouchFlingGuis()
-
     local before = {}
     for _, container in ipairs({playerGui, game:GetService("CoreGui")}) do
         pcall(function()
@@ -976,21 +1058,16 @@ addButton("Touch Fling", function()
             end
         end)
     end
-
     local success, err = pcall(function()
         loadstring(game:HttpGet("https://raw.githubusercontent.com/D3rp-Kidd/Touch-Fling/refs/heads/main/Touch_fling_animated_close_open.lua"))()
     end)
-
     if success then
         task.wait(0.25)
         for _, container in ipairs({playerGui, game:GetService("CoreGui")}) do
             pcall(function()
                 for _, object in ipairs(container:GetDescendants()) do
-                    if object:IsA("ScreenGui") and not before[object] then
-                        local name = object.Name:lower()
-                        if name:find("touchfling", 1, true) or name:find("touch_fling", 1, true) or name:find("touch fling", 1, true) then
-                            table.insert(touchFlingGuis, object)
-                        end
+                    if object:IsA("ScreenGui") and not before[object] and isTouchFlingName(object.Name) then
+                        table.insert(touchFlingGuis, object)
                     end
                 end
             end)
@@ -999,27 +1076,239 @@ addButton("Touch Fling", function()
         warn("Failed to load Touch Fling: " .. tostring(err))
     end
 end)
-
-addButton("Destroy All Touch Fling Scripts", function()
-    destroyTouchFlingGuis()
-end)
-
+addButton("Destroy All Touch Fling Scripts", destroyTouchFlingGuis)
+currentPage = scriptsPage
 addButton("Hubs", function() animateWindow(hubsFrame, not hubsFrame.Visible) end)
 
--- Game-specific hub: only create the opener while in Just a baseplate.
+------------------------------------------------------------------
+-- OUR SCRIPTS WINDOW (type a name, paste a script, add a button)
+------------------------------------------------------------------
+local ourFrame, ourHeader, ourClose = makeWindow("OurScriptsFrame", "D3rp Client - Our Scripts", UDim2.fromOffset(320, 430), UDim2.new(0.5, -120, 0.5, -215), hubsGui)
+makeDraggable(ourFrame, ourHeader)
+ourFrame.Visible = false
+ourClose.Activated:Connect(function() animateWindow(ourFrame, false) end)
+
+local function makeInput(name, placeholder, y, height, multiline)
+    local box = Instance.new("TextBox")
+    box.Name = name
+    box.Position = UDim2.fromOffset(10, y)
+    box.Size = UDim2.new(1, -20, 0, height)
+    box.BackgroundColor3 = BLACK
+    box.BorderColor3 = RED
+    box.BorderSizePixel = 1
+    box.TextColor3 = WHITE
+    box.PlaceholderColor3 = Color3.fromRGB(180, 180, 180)
+    box.PlaceholderText = placeholder
+    box.Text = ""
+    box.ClearTextOnFocus = false
+    box.Font = Enum.Font.Code
+    box.TextSize = 14
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.TextYAlignment = multiline and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center
+    box.MultiLine = multiline or false
+    box.TextWrapped = multiline or false
+    box.ClipsDescendants = true
+    box.Parent = ourFrame
+    addDoubleOutline(box, 1)
+    return box
+end
+
+local ourNameBox = makeInput("ScriptNameBox", "Button name", 50, 32, false)
+local ourCodeBox = makeInput("ScriptCodeBox", "Paste your script here (or a link to one)", 90, 120, true)
+
+local ourAddButton = Instance.new("TextButton")
+ourAddButton.Name = "AddScriptButton"
+ourAddButton.Position = UDim2.fromOffset(10, 218)
+ourAddButton.Size = UDim2.new(1, -20, 0, 32)
+styleButton(ourAddButton, "Add Script Button", RED)
+ourAddButton.Parent = ourFrame
+
+local ourList = Instance.new("ScrollingFrame")
+ourList.Name = "OurScriptsList"
+ourList.Position = UDim2.fromOffset(10, 260)
+ourList.Size = UDim2.new(1, -20, 1, -270)
+ourList.BackgroundTransparency = 1
+ourList.BorderSizePixel = 0
+ourList.ScrollBarThickness = 4
+ourList.ScrollBarImageColor3 = RED
+ourList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ourList.CanvasSize = UDim2.new()
+ourList.Parent = ourFrame
+local ourLayout = Instance.new("UIListLayout")
+ourLayout.Padding = UDim.new(0, 5)
+ourLayout.SortOrder = Enum.SortOrder.LayoutOrder
+ourLayout.Parent = ourList
+
+local emptyNotice = Instance.new("TextLabel")
+emptyNotice.Name = "EmptyNotice"
+emptyNotice.Size = UDim2.new(1, -5, 0, 30)
+emptyNotice.LayoutOrder = -1
+emptyNotice.BackgroundTransparency = 1
+emptyNotice.Text = "No scripts added yet."
+emptyNotice.TextColor3 = WHITE
+emptyNotice.Font = Enum.Font.Code
+emptyNotice.TextSize = 14
+emptyNotice.Parent = ourList
+
+local savedCount = 0
+local function runSaved(label, code)
+    local source = code
+    -- If you pasted a link instead of code, download it first.
+    if code:match("^%s*https?://") then
+        local ok, result = pcall(function() return game:HttpGet((code:gsub("%s+", ""))) end)
+        if not ok then warn("Failed to download " .. label .. ": " .. tostring(result)); return end
+        source = result
+    end
+    local fn, compileError = loadstring(source)
+    if not fn then warn("Error in " .. label .. ": " .. tostring(compileError)); return end
+    local ok, runError = pcall(fn)
+    if not ok then warn("Error running " .. label .. ": " .. tostring(runError)) end
+end
+
+local function addSavedScript(label, code)
+    savedCount += 1
+    emptyNotice.Visible = false
+
+    local row = Instance.new("Frame")
+    row.Name = "SavedScriptRow"
+    row.Size = UDim2.new(1, -5, 0, 35)
+    row.LayoutOrder = savedCount
+    row.BackgroundTransparency = 1
+    row.Parent = ourList
+
+    local run = Instance.new("TextButton")
+    run.Name = "RunSavedScriptButton"
+    run.Size = UDim2.new(1, -40, 1, 0)
+    styleButton(run, label)
+    run.Parent = row
+    run.Activated:Connect(function() runSaved(label, code) end)
+
+    local remove = Instance.new("TextButton")
+    remove.Name = "RemoveSavedScriptButton"
+    remove.Size = UDim2.fromOffset(34, 35)
+    remove.Position = UDim2.new(1, -34, 0, 0)
+    styleButton(remove, "X", RED)
+    remove.Parent = row
+    remove.Activated:Connect(function()
+        row:Destroy()
+        local any = false
+        for _, child in ipairs(ourList:GetChildren()) do
+            if child.Name == "SavedScriptRow" then any = true break end
+        end
+        emptyNotice.Visible = not any
+    end)
+end
+
+ourAddButton.Activated:Connect(function()
+    local label = ourNameBox.Text
+    local code = ourCodeBox.Text
+    if label:gsub("%s", "") == "" or code:gsub("%s", "") == "" then
+        setButtonText(ourAddButton, "Enter a name and a script")
+        task.delay(1.5, function() setButtonText(ourAddButton, "Add Script Button") end)
+        return
+    end
+    addSavedScript(label, code)
+    ourNameBox.Text = ""
+    ourCodeBox.Text = ""
+end)
+
+-- Preloaded scripts
+addSavedScript("Role ESP", [==[
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local localPlayer = Players.LocalPlayer
+
+local COLORS = {
+	Murderer = Color3.fromRGB(255, 0, 0),
+	Sheriff = Color3.fromRGB(0, 120, 255),
+	Innocent = Color3.fromRGB(0, 255, 0),
+}
+
+-- Role is detected by which tool the player holds (equipped or in backpack)
+local function getRole(player)
+	local function has(toolName)
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		return (player.Character and player.Character:FindFirstChild(toolName))
+			or (backpack and backpack:FindFirstChild(toolName))
+	end
+
+	if has("Knife") then return "Murderer" end
+	if has("Gun") then return "Sheriff" end
+	return "Innocent"
+end
+
+local function updateHighlight(player)
+	if player == localPlayer then return end
+	local char = player.Character
+	if not char then return end
+
+	local role = getRole(player)
+	local hl = char:FindFirstChild("RoleESP")
+
+	if not hl then
+		hl = Instance.new("Highlight")
+		hl.Name = "RoleESP"
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop -- visible through walls
+		hl.FillTransparency = 0.5
+		hl.Parent = char
+	end
+
+	hl.FillColor = COLORS[role]
+	hl.OutlineColor = COLORS[role]
+end
+
+RunService.Heartbeat:Connect(function()
+	for _, player in ipairs(Players:GetPlayers()) do
+		updateHighlight(player)
+	end
+end)
+]==])
+
+addSavedScript("Gun ESP", [==[
+local Workspace = game:GetService("Workspace")
+
+local GUN_DROP_NAME = "GunDrop" -- change this to match your copy's dropped gun
+local GUN_COLOR = Color3.fromRGB(255, 220, 0)
+
+local function highlightGun(obj)
+	if obj.Name ~= GUN_DROP_NAME then return end
+	if obj:FindFirstChild("GunESP") then return end
+
+	local hl = Instance.new("Highlight")
+	hl.Name = "GunESP"
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop -- visible through walls
+	hl.FillColor = GUN_COLOR
+	hl.OutlineColor = GUN_COLOR
+	hl.FillTransparency = 0.3
+	hl.Parent = obj
+end
+
+-- Catch any gun drops already in the map
+for _, obj in ipairs(Workspace:GetDescendants()) do
+	highlightGun(obj)
+end
+
+-- Catch new drops as they appear
+Workspace.DescendantAdded:Connect(highlightGun)
+]==])
+
+addButton("Our Scripts", function() animateWindow(ourFrame, not ourFrame.Visible) end)
+
+------------------------------------------------------------------
+-- JUST A BASEPLATE HUB (only in that place)
+------------------------------------------------------------------
 if game.PlaceId == 123974602339071 then
     local baseplateGui = Instance.new("ScreenGui")
     baseplateGui.Name = "D3rpJustABaseplateHubGui"
     baseplateGui.ResetOnSpawn = false
     baseplateGui.DisplayOrder = 11
     baseplateGui.Parent = playerGui
+    table.insert(extraGuis, baseplateGui)
 
     local baseplateFrame, baseplateHeader, baseplateClose = makeWindow(
-        "JustABaseplateHubWindow",
-        "D3rp Just a Baseplate Hub",
-        UDim2.fromOffset(350, 260),
-        UDim2.new(0.5, 190, 0.5, -130),
-        baseplateGui
+        "JustABaseplateHubWindow", "D3rp Just a Baseplate Hub",
+        UDim2.fromOffset(350, 260), UDim2.new(0.5, 190, 0.5, -130), baseplateGui
     )
     makeDraggable(baseplateFrame, baseplateHeader)
     baseplateFrame.Visible = false
@@ -1032,11 +1321,9 @@ if game.PlaceId == 123974602339071 then
     baseplateList.ScrollBarThickness = 6
     baseplateList.ScrollBarImageColor3 = RED
     baseplateList.ScrollingDirection = Enum.ScrollingDirection.Y
-    baseplateList.ScrollingEnabled = true
     baseplateList.Active = true
-    -- Keep the hub's list scroll canvas synced to every button added below.
-    baseplateList.AutomaticCanvasSize = Enum.AutomaticSize.None
-    baseplateList.CanvasSize = UDim2.new(0, 0, 0, 0)
+    baseplateList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    baseplateList.CanvasSize = UDim2.new()
     baseplateList.ClipsDescendants = true
     baseplateList.Position = UDim2.fromOffset(10, 55)
     baseplateList.Size = UDim2.new(1, -20, 1, -65)
@@ -1047,50 +1334,39 @@ if game.PlaceId == 123974602339071 then
     baseplateLayout.SortOrder = Enum.SortOrder.LayoutOrder
     baseplateLayout.Parent = baseplateList
 
-    local function updateBaseplateCanvas()
-        baseplateList.CanvasSize = UDim2.new(
-            0, 0, 0, baseplateLayout.AbsoluteContentSize.Y + 10
-        )
+    local function addBaseplateButton(order, label, callback)
+        local button = Instance.new("TextButton")
+        button.Name = (label:gsub("[^%w]", "")) .. "Button"
+        button.Size = UDim2.new(1, -8, 0, 36)
+        button.LayoutOrder = order
+        styleButton(button, label)
+        button.Parent = baseplateList
+        button.Activated:Connect(callback)
+        return button
     end
-    baseplateLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(updateBaseplateCanvas)
-    updateBaseplateCanvas()
 
-    local locustButton = Instance.new("TextButton")
-    locustButton.Name = "FELocustButton"
-    locustButton.Size = UDim2.new(1, 0, 0, 36)
-    locustButton.LayoutOrder = 1
-    styleButton(locustButton, "FE locust")
-    locustButton.Parent = baseplateList
-    locustButton.Activated:Connect(function()
-        local player = game:GetService("Players").LocalPlayer
+    -- FE locust sends its setup commands in chat first.
+    addBaseplateButton(1, "FE locust", function()
         local messages = {
             "-gh",
             "-gh 105900284766105 89011214394076 80591929991021 74841586768030 79723296413410 71673828053110 18626055142 18625377030 17314457081 17606680159",
             "-sh",
             "-pd",
         }
-
-        -- Send each command through whichever Roblox chat system is available.
         local function sendChatMessage(message)
             local textChatService = game:GetService("TextChatService")
             if textChatService.ChatVersion == Enum.ChatVersion.TextChatService then
                 local channels = textChatService:FindFirstChild("TextChannels")
                 local general = channels and channels:FindFirstChild("RBXGeneral")
-                if not general then
-                    error("RBXGeneral chat channel was not found")
-                end
+                if not general then error("RBXGeneral chat channel was not found") end
                 general:SendAsync(message)
             else
-                local replicatedStorage = game:GetService("ReplicatedStorage")
-                local events = replicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+                local events = game:GetService("ReplicatedStorage"):FindFirstChild("DefaultChatSystemChatEvents")
                 local sayRequest = events and events:FindFirstChild("SayMessageRequest")
-                if not sayRequest then
-                    error("Legacy chat send event was not found")
-                end
+                if not sayRequest then error("Legacy chat send event was not found") end
                 sayRequest:FireServer(message, "All")
             end
         end
-
         local success, err = pcall(function()
             for _, message in ipairs(messages) do
                 task.wait(1)
@@ -1099,183 +1375,108 @@ if game.PlaceId == 123974602339071 then
             task.wait(1)
             loadstring(game:HttpGet("https://rawscripts.net/raw/UP-Just-a-baseplate.-locust-by-melon-scripter-check-the-description-for-the-hats-223048"))()
         end)
-        if not success then
-            warn("FE locust failed: " .. tostring(err))
-        end
+        if not success then warn("FE locust failed: " .. tostring(err)) end
     end)
 
-    local lolitaButton = Instance.new("TextButton")
-    lolitaButton.Name = "LolitaGlicherButton"
-    lolitaButton.Size = UDim2.new(1, 0, 0, 36)
-    lolitaButton.LayoutOrder = 2
-    styleButton(lolitaButton, "lolita Glicher")
-    lolitaButton.Parent = baseplateList
-    lolitaButton.Activated:Connect(function()
-        local success, err = pcall(function()
-            loadstring(game:HttpGet("https://raw.githubusercontent.com/Jskfhggjxu/My-Script/refs/heads/main/fe-Lolita-glitcher.lua"))()
-        end)
-        if not success then
-            warn("Failed to load lolita Glicher: " .. tostring(err))
-        end
-    end)
-
-    -- TEMPLATE BUTTON 1: paste your own code inside runTemplate1().
-    -- Keep the code in this function so it runs when the button is clicked.
-    local function runTemplate1()
-        -- PASTE YOUR SCRIPT CODE BELOW THIS LINE.
-        -- Example: print("Template 1 clicked!")
-        -- PASTE YOUR SCRIPT CODE ABOVE THIS LINE.
+    -- To add another script: add a { label, url } entry here.
+    local baseplateScripts = {
+        {"lolita Glicher", "https://raw.githubusercontent.com/Jskfhggjxu/My-Script/refs/heads/main/fe-Lolita-glitcher.lua"},
+        {"HackerX", "https://scriptblox.com/raw/UP-Just-a-baseplate.-FE-ServerHcker-X-or-Working-226068"},
+        {"FE Admin Noli", "https://raw.githubusercontent.com/Jskfhggjxu/My-Script/refs/heads/main/Admin%20Noli%20-%20Limb%20Reanimation.lua"},
+        {"FE Slasher", "https://raw.githubusercontent.com/Jskfhggjxu/My-Script/refs/heads/main/Fe%20Forsaken%20Jason%20-%20Limb%20Reanimation%20v2.lua"},
+        {"OpenSource Admin", "https://raw.githubusercontent.com/MelonsStuff/FEVerse/refs/heads/main/OpenSource/Admin.luau"},
+        {"FE Terraprisma", "https://scriptblox.com/raw/UP-Just-a-baseplate.-Fe-terraprisma-227130"},
+    }
+    for index, entry in ipairs(baseplateScripts) do
+        addBaseplateButton(index + 1, entry[1], function() runRemote(entry[1], entry[2]) end)
     end
 
-    local templateButton = Instance.new("TextButton")
-    templateButton.Name = "HackerX"
-    templateButton.Size = UDim2.new(1, 0, 0, 36)
-    templateButton.LayoutOrder = 3
-    styleButton(templateButton, "HackerX")
-    templateButton.Parent = baseplateList
-    templateButton.Activated:Connect(function()
-        local success, err = pcall(function()
-            runTemplate1()
-            loadstring(game:HttpGet("https://scriptblox.com/raw/UP-Just-a-baseplate.-FE-ServerHcker-X-or-Working-226068"))()
-        end)
-        if not success then
-            warn("HackerX 1 failed: " .. tostring(err))
-        end
-    end)
-
-    -- TEMPLATE BUTTON 2: paste your own code inside runTemplate2().
-    local function runTemplate2()
-        -- PASTE YOUR SCRIPT CODE BELOW THIS LINE.
-        -- Example: print("Template 2 clicked!")
-        -- PASTE YOUR SCRIPT CODE ABOVE THIS LINE.
-    end
-
-    local templateButton2 = Instance.new("TextButton")
-    templateButton2.Name = "CustomScript2Button"
-    templateButton2.Size = UDim2.new(1, 0, 0, 36)
-    templateButton2.LayoutOrder = 4
-    styleButton(templateButton2, "FE Admin Noli")
-    templateButton2.Parent = baseplateList
-    templateButton2.Activated:Connect(function()
-        local success, err = pcall(function()
-            runTemplate2()
-            loadstring(game:HttpGet("https://raw.githubusercontent.com/Jskfhggjxu/My-Script/refs/heads/main/Admin%20Noli%20-%20Limb%20Reanimation.lua"))()
-        end)
-        if not success then
-            warn("FE Admin Noli failed: " .. tostring(err))
-        end
-    end)
-
-    -- TEMPLATE BUTTON 3: paste your own code inside runTemplate3().
-    local function runTemplate3()
-        -- PASTE YOUR SCRIPT CODE BELOW THIS LINE.
-        -- Example: print("Template 3 clicked!")
-        -- PASTE YOUR SCRIPT CODE ABOVE THIS LINE.
-    end
-
-    local templateButton3 = Instance.new("TextButton")
-    templateButton3.Name = "CustomScript3Button"
-    templateButton3.Size = UDim2.new(1, 0, 0, 36)
-    templateButton3.LayoutOrder = 5
-    styleButton(templateButton3, "FE Slasher")
-    templateButton3.Parent = baseplateList
-    templateButton3.Activated:Connect(function()
-        local success, err = pcall(function()
-            runTemplate3()
-            loadstring(game:HttpGet("https://raw.githubusercontent.com/Jskfhggjxu/My-Script/refs/heads/main/Fe%20Forsaken%20Jason%20-%20Limb%20Reanimation%20v2.lua"))()
-        end)
-        if not success then
-            warn("FE Slasher failed: " .. tostring(err))
-        end
-    end)
-
-    -- OpenSource Admin button
-    local openSourceAdminButton = Instance.new("TextButton")
-    openSourceAdminButton.Name = "OpenSourceAdminButton"
-    openSourceAdminButton.Size = UDim2.new(1, 0, 0, 36)
-    openSourceAdminButton.LayoutOrder = 6
-    styleButton(openSourceAdminButton, "OpenSource Admin")
-    openSourceAdminButton.Parent = baseplateList
-    openSourceAdminButton.Activated:Connect(function()
-        local success, err = pcall(function()
-            loadstring(game:HttpGet("https://raw.githubusercontent.com/MelonsStuff/FEVerse/refs/heads/main/OpenSource/Admin.luau"))()
-        end)
-        if not success then
-            warn("OpenSource Admin failed: " .. tostring(err))
-        end
-    end)
-
-    -- FE Terraprisma button
-    local terraprismaButton = Instance.new("TextButton")
-    terraprismaButton.Name = "TerraprismaButton"
-    terraprismaButton.Size = UDim2.new(1, -8, 0, 36)
-    terraprismaButton.LayoutOrder = 7
-    styleButton(terraprismaButton, "FE Terraprisma")
-    terraprismaButton.Parent = baseplateList
-    terraprismaButton.Activated:Connect(function()
-        local success, err = pcall(function()
-            loadstring(game:HttpGet("https://scriptblox.com/raw/UP-Just-a-baseplate.-Fe-terraprisma-227130"))()
-        end)
-        if not success then
-            warn("FE Terraprisma failed: " .. tostring(err))
-        end
-    end)
-
-    local baseplateOpener = addButton("Just a Baseplate Hub", function()
+    addButton("Just a Baseplate Hub", function()
         animateWindow(baseplateFrame, not baseplateFrame.Visible)
     end)
-    baseplateOpener.LayoutOrder = 140
 end
 
--- Settings opener on the main button list.
-addButton("Settings", function() animateWindow(settingsFrame, not settingsFrame.Visible) end)
+------------------------------------------------------------------
+-- SETTINGS WINDOW
+------------------------------------------------------------------
+local settingsFrame, settingsHeader, settingsClose = makeWindow("SettingsWindow", "D3rp Client - Settings", UDim2.fromOffset(360, 280), UDim2.new(0.5, 185, 0.5, -140), gui)
+settingsFrame.Visible = false
+makeDraggable(settingsFrame, settingsHeader)
+settingsClose.Activated:Connect(function() animateWindow(settingsFrame, false) end)
 
--- Main and Hubs resizing controls.
-local function addResizeControls(frame, minSize, maxSize, buttonText, buttonY)
-    local enabled = false
-    local toggle = Instance.new("TextButton")
-    toggle.Name = frame.Name .. "SizableModeButton"; toggle.Size = UDim2.new(1, -20, 0, 30)
-    toggle.Position = UDim2.new(0, 10, 1, buttonY); styleButton(toggle, buttonText .. ": OFF"); toggle.TextSize = 13; toggle.Parent = frame
-    local handle = Instance.new("TextButton")
-    handle.Name = frame.Name .. "ResizeHandle"; handle.Size = UDim2.fromOffset(22, 22)
-    handle.Position = UDim2.new(1, -22, 1, -22); styleButton(handle, "↘", WHITE); handle.Visible = false; handle.Parent = frame    local resizing, resizeStart, sizeStart = false, nil, nil
-    toggle.Activated:Connect(function()
-        enabled = not enabled; toggle.Text = buttonText .. ": " .. (enabled and "ON" or "OFF"); handle.Visible = enabled
-    end)
-    handle.InputBegan:Connect(function(input)
-        if not enabled then return end
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            resizing = true; resizeStart = input.Position; sizeStart = frame.AbsoluteSize
-        end
-    end)
-    UIS.InputChanged:Connect(function(input)
-        if not resizing then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-            local delta = input.Position - resizeStart
-            frame.Size = UDim2.fromOffset(math.clamp(sizeStart.X + delta.X, minSize.X, maxSize.X), math.clamp(sizeStart.Y + delta.Y, minSize.Y, maxSize.Y))
-        end
-    end)
-    UIS.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then resizing = false end
-    end)
-    return toggle, handle
+local settingsBody = Instance.new("ScrollingFrame")
+settingsBody.Name = "SettingsScrollingFrame"
+settingsBody.Position = UDim2.fromOffset(10, 55)
+settingsBody.Size = UDim2.new(1, -20, 1, -65)
+settingsBody.BackgroundTransparency = 1
+settingsBody.BorderSizePixel = 0
+settingsBody.ScrollBarThickness = 6
+settingsBody.ScrollBarImageColor3 = RED
+settingsBody.ScrollingDirection = Enum.ScrollingDirection.Y
+settingsBody.Active = true
+settingsBody.ClipsDescendants = true
+settingsBody.AutomaticCanvasSize = Enum.AutomaticSize.None
+settingsBody.CanvasSize = UDim2.new(0, 0, 0, 800)
+settingsBody.Parent = settingsFrame
+
+local function settingsLabel(name, text, y)
+    local label = Instance.new("TextLabel")
+    label.Name = name
+    label.Position = UDim2.fromOffset(0, y)
+    label.Size = UDim2.new(1, 0, 0, 22)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = WHITE
+    label.Font = Enum.Font.Code
+    label.TextSize = 14
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = settingsBody
+    return label
 end
-local mainSizableButton, mainResizeHandle = addResizeControls(main, Vector2.new(300, 250), Vector2.new(650, 650), "Enable Sizable Mode", -120)
-local settingsSizableButton, settingsResizeHandle = addResizeControls(settingsFrame, Vector2.new(320, 240), Vector2.new(700, 650), "Enable Settings Resizing", -45)
+local function settingsTextBox(name, placeholder, text, y)
+    local box = Instance.new("TextBox")
+    box.Name = name
+    box.Position = UDim2.fromOffset(0, y)
+    box.Size = UDim2.new(1, 0, 0, 32)
+    box.BackgroundColor3 = BLACK
+    box.BorderColor3 = RED
+    box.BorderSizePixel = 1
+    box.TextColor3 = WHITE
+    box.PlaceholderColor3 = Color3.fromRGB(180, 180, 180)
+    box.PlaceholderText = placeholder
+    box.Text = text
+    box.ClearTextOnFocus = false
+    box.Font = Enum.Font.Code
+    box.TextSize = 15
+    box.Parent = settingsBody
+    addDoubleOutline(box, 1)
+    return box
+end
+local function settingsButton(name, text, y, height, color)
+    local button = Instance.new("TextButton")
+    button.Name = name
+    button.Position = UDim2.fromOffset(0, y)
+    button.Size = UDim2.new(1, 0, 0, height or 32)
+    styleButton(button, text, color)
+    button.TextSize = 13
+    button.Parent = settingsBody
+    return button
+end
 
--- Fly speed slider in Settings.
-local flySpeedLabel = Instance.new("TextLabel")
-flySpeedLabel.Name = "FlySpeedLabel"
-flySpeedLabel.Position = UDim2.fromOffset(0, 95)
-flySpeedLabel.Size = UDim2.new(1, 0, 0, 22)
-flySpeedLabel.BackgroundTransparency = 1
-flySpeedLabel.TextColor3 = WHITE
-flySpeedLabel.Font = Enum.Font.Code
-flySpeedLabel.TextSize = 14
-flySpeedLabel.TextXAlignment = Enum.TextXAlignment.Left
-flySpeedLabel.Text = "Fly Speed: " .. tostring(flySpeed)
-flySpeedLabel.Parent = settingsBody
+-- Dynamic animations toggle
+local dynamicButton = settingsButton("DynamicAnimationsButton", "Enable Dynamic animations: ON", 0, 42)
+dynamicButton.TextSize = 15
+dynamicButton.TextWrapped = true
+dynamicButton.Activated:Connect(function()
+    dynamicAnimations = not dynamicAnimations
+    setButtonText(dynamicButton, "Enable Dynamic animations: " .. (dynamicAnimations and "ON" or "OFF"))
+end)
+local settingsHint = settingsLabel("SettingsHint", "Smooth dragging and window transitions.\nUtility controls are managed below.", 46)
+settingsHint.Size = UDim2.new(1, 0, 0, 42)
+settingsHint.TextWrapped = true
 
+-- Fly speed slider
+local flySpeedLabel = settingsLabel("FlySpeedLabel", "Fly Speed: " .. tostring(flySpeed), 95)
 local flySpeedTrack = Instance.new("TextButton")
 flySpeedTrack.Name = "FlySpeedSliderTrack"
 flySpeedTrack.Position = UDim2.fromOffset(0, 120)
@@ -1285,7 +1486,6 @@ flySpeedTrack.BackgroundColor3 = Color3.fromRGB(45, 0, 0)
 flySpeedTrack.BorderSizePixel = 1
 flySpeedTrack.BorderColor3 = RED
 flySpeedTrack.AutoButtonColor = false
-flySpeedTrack.ClipsDescendants = false
 flySpeedTrack.Parent = settingsBody
 
 local flySpeedFill = Instance.new("Frame")
@@ -1312,8 +1512,13 @@ local function setFlySpeedFromX(x)
     flySpeed = math.clamp(math.floor(alpha * 200 + 0.5), 1, 200)
     local fraction = flySpeed / 200
     flySpeedLabel.Text = "Fly Speed: " .. tostring(flySpeed)
-    flySpeedFill.Size = UDim2.new(fraction, 0, 1, 0)
-    flySpeedKnob.Position = UDim2.new(fraction, 0, 0.5, 0)
+    if dynamicAnimations then
+        tween(flySpeedFill, 0.08, {Size = UDim2.new(fraction, 0, 1, 0)}, Enum.EasingStyle.Quad)
+        tween(flySpeedKnob, 0.08, {Position = UDim2.new(fraction, 0, 0.5, 0)}, Enum.EasingStyle.Quad)
+    else
+        flySpeedFill.Size = UDim2.new(fraction, 0, 1, 0)
+        flySpeedKnob.Position = UDim2.new(fraction, 0, 0.5, 0)
+    end
 end
 flySpeedTrack.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -1321,110 +1526,835 @@ flySpeedTrack.InputBegan:Connect(function(input)
         setFlySpeedFromX(input.Position.X)
     end
 end)
-UIS.InputChanged:Connect(function(input)
+track(UIS.InputChanged:Connect(function(input)
     if draggingFlySlider and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
         setFlySpeedFromX(input.Position.X)
     end
-end)
-UIS.InputEnded:Connect(function(input)
+end))
+track(UIS.InputEnded:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         draggingFlySlider = false
     end
-end)
+end))
 
--- Utility controls live in Settings instead of cluttering the main window.
--- These buttons are available after opening Settings.
-mainSizableButton.Parent = settingsBody
-mainSizableButton.Position = UDim2.fromOffset(0, 155)
-mainSizableButton.Size = UDim2.new(1, 0, 0, 32)
-mainSizableButton.TextSize = 13
-mainHideButton.Parent = settingsBody
-mainHideButton.Position = UDim2.fromOffset(0, 195)
-mainHideButton.Size = UDim2.new(1, 0, 0, 32)
-mainHideButton.Text = "Hide Main GUI"
-mainHideButton.TextSize = 13
-settingsSizableButton.Parent = settingsBody
-settingsSizableButton.Position = UDim2.fromOffset(0, 235)
-settingsSizableButton.Size = UDim2.new(1, 0, 0, 32)
-settingsSizableButton.TextSize = 13
+-- Window sizing controls
+local function addResizeControls(frame, minSize, maxSize, buttonText, y)
+    local enabled = false
+    local toggle = settingsButton(frame.Name .. "SizableModeButton", buttonText .. ": OFF", y, 32)
 
-local resetSizesButton = Instance.new("TextButton")
-resetSizesButton.Name = "ResetAllWindowSizesButton"
-resetSizesButton.Position = UDim2.fromOffset(0, 275)
-resetSizesButton.Size = UDim2.new(1, 0, 0, 32)
-styleButton(resetSizesButton, "Reset All Window Sizes", WHITE)
-resetSizesButton.TextSize = 13
-resetSizesButton.Parent = settingsBody
+    local handle = Instance.new("TextButton")
+    handle.Name = frame.Name .. "ResizeHandle"
+    handle.Size = UDim2.fromOffset(22, 22)
+    handle.Position = UDim2.new(1, -22, 1, -22)
+    styleButton(handle, "↘", WHITE)
+    handle.Visible = false
+    handle.Parent = frame
+
+    local resizing, resizeStart, sizeStart = false, nil, nil
+    toggle.Activated:Connect(function()
+        enabled = not enabled
+        setButtonText(toggle, buttonText .. ": " .. (enabled and "ON" or "OFF"))
+        handle.Visible = enabled
+    end)
+    handle.InputBegan:Connect(function(input)
+        if not enabled then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            resizing = true
+            resizeStart = input.Position
+            sizeStart = frame.AbsoluteSize
+        end
+    end)
+    track(UIS.InputChanged:Connect(function(input)
+        if not resizing then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - resizeStart
+            local newSize = UDim2.fromOffset(
+                math.clamp(sizeStart.X + delta.X, minSize.X, maxSize.X),
+                math.clamp(sizeStart.Y + delta.Y, minSize.Y, maxSize.Y)
+            )
+            frame.Size = newSize
+            lastWindowSizes[frame] = newSize
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            resizing = false
+        end
+    end))
+    return toggle, handle
+end
+addResizeControls(main, Vector2.new(300, 250), Vector2.new(650, 650), "Enable Sizable Mode", 155)
+
+local mainHideButton = settingsButton("MainHideButton", "Hide Main GUI", 195, 32, WHITE)
+mainHideButton.Activated:Connect(hideMain)
+
+addResizeControls(settingsFrame, Vector2.new(320, 240), Vector2.new(700, 650), "Enable Settings Resizing", 235)
+
+local resetSizesButton = settingsButton("ResetAllWindowSizesButton", "Reset All Window Sizes", 275, 32, WHITE)
 resetSizesButton.Activated:Connect(function()
-    -- Restore every resizable window to the size it had when created.
-    for _, frame in ipairs({main, settingsFrame, hubsFrame}) do
+    for _, frame in ipairs({main, settingsFrame, hubsFrame, ourFrame}) do
         local normalSize = normalSizes[frame]
-        if normalSize and frame and frame.Parent then
+        if normalSize and frame.Parent then
             lastWindowSizes[frame] = normalSize
             tween(frame, 0.2, {Size = normalSize})
         end
     end
 end)
 
--- Keep the resize handles attached to their actual windows, not Settings.
-mainResizeHandle.Parent = main
-settingsResizeHandle.Parent = settingsFrame
+-- (Button Descriptions toggle is added at y = 315 by the tooltip system below.)
 
--- Click teleport
-local clickTeleportEnabled = false
-addButton("Click TP: OFF", function(button)
-    clickTeleportEnabled = not clickTeleportEnabled; button.Text = clickTeleportEnabled and "Click TP: ON" or "Click TP: OFF"
-    originalTexts[button] = button.Text; updateLeet()
-end)
-mouse.Button1Down:Connect(function()
-    if not clickTeleportEnabled then return end
-    local target = mouse.Target; if not target then return end
-    if target:IsDescendantOf(main) or target:IsDescendantOf(leetButton) or target:IsDescendantOf(hubsFrame) or target:IsDescendantOf(settingsFrame) then return end
-    local character = player.Character; local root = character and character:FindFirstChild("HumanoidRootPart")
-    if root then root.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 4, 0)) end
+-- Max walk speed
+local maxSpeedLabel = settingsLabel("MaxWalkSpeedLabel", "Set Max Walk Speed (1-10000)", 398)
+local maxSpeedInput = settingsTextBox("MaxWalkSpeedInput", "Type maximum walk speed", tostring(maxWalkSpeed), 423)
+local applyMaxSpeedButton = settingsButton("ApplyMaxWalkSpeedButton", "Apply Max Walk Speed", 461, 32)
+applyMaxSpeedButton.Activated:Connect(function()
+    local number = tonumber(maxSpeedInput.Text)
+    if not number or number ~= number then
+        maxSpeedLabel.Text = "Enter a valid number from 1 to 10000"
+        return
+    end
+    maxWalkSpeed = math.clamp(math.floor(number + 0.5), 1, 10000)
+    maxSpeedInput.Text = tostring(maxWalkSpeed)
+    maxSpeedLabel.Text = "Max Walk Speed: " .. tostring(maxWalkSpeed)
+    setWalkSpeedSlider(math.min(walkSpeed, maxWalkSpeed))
 end)
 
-UIS.InputBegan:Connect(function(input, processed)
+-- Hide / show keybind
+local hideKeyHint = settingsLabel("HideKeybindHint", "Hide/Show keybind (current: Q)", 503)
+local hideKeyInput = settingsTextBox("HideKeybindInput", "Type a key, e.g. Q, G, F", "", 528)
+local setHideKeyButton = settingsButton("SetHideKeybindButton", "Set Hide Keybind", 566, 32)
+setHideKeyButton.Activated:Connect(function()
+    local typed = string.lower((hideKeyInput.Text:gsub("%s+", "")))
+    local found
+    for _, keyCode in ipairs(Enum.KeyCode:GetEnumItems()) do
+        if string.lower(keyCode.Name) == typed and keyCode ~= Enum.KeyCode.Unknown then
+            found = keyCode
+            break
+        end
+    end
+    if not found then
+        hideKeyHint.Text = "Invalid key. Try Q, G, F, Space, etc."
+        return
+    end
+    hideKeyCode = found
+    hideKeyHint.Text = "Hide/Show keybind (current: " .. found.Name .. ")"
+end)
+
+-- Theme presets (colors fade smoothly)
+settingsLabel("ThemeTitle", "Interface Theme", 610).TextSize = 16
+local themePresets = {
+    {name = "Red", color = Color3.fromRGB(255, 0, 0)},
+    {name = "Purple", color = Color3.fromRGB(180, 80, 255)},
+    {name = "Blue", color = Color3.fromRGB(55, 145, 255)},
+    {name = "Green", color = Color3.fromRGB(50, 220, 120)},
+    {name = "Gold", color = Color3.fromRGB(255, 195, 45)},
+    {name = "Cyan", color = Color3.fromRGB(45, 220, 235)},
+}
+local function isThemeButtonPart(object)
+    if string.find(object.Name, "ThemeButton", 1, true) then return true end
+    local parent = object.Parent
+    return parent ~= nil and string.find(parent.Name, "ThemeButton", 1, true) ~= nil
+end
+local function applyTheme(color)
+    ACCENT = color
+    THEME_TEXT = color
+    for _, object in ipairs(gui:GetDescendants()) do
+        if not isThemeButtonPart(object) then
+            if object.Name == "TabIndicator" then
+                quickTween(object, 0.3, {BackgroundColor3 = color})
+            elseif object:IsA("UIStroke") and object.Name == "BrightRedOutline" then
+                quickTween(object, 0.3, {Color = color})
+            elseif object:IsA("GuiObject") and object.BorderSizePixel > 0 then
+                quickTween(object, 0.3, {BorderColor3 = color})
+            end
+            if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
+                quickTween(object, 0.3, {TextColor3 = color})
+            end
+            if object:IsA("ScrollingFrame") then
+                object.ScrollBarImageColor3 = color
+            end
+        end
+    end
+end
+for index, preset in ipairs(themePresets) do
+    local column = (index - 1) % 2
+    local row = math.floor((index - 1) / 2)
+    local themeButton = Instance.new("TextButton")
+    themeButton.Name = preset.name .. "ThemeButton"
+    themeButton.Position = UDim2.new(column * 0.5, column * 5, 0, 640 + row * 40)
+    themeButton.Size = UDim2.new(0.5, -5, 0, 34)
+    styleButton(themeButton, preset.name, preset.color)
+    themeButton.BorderColor3 = preset.color
+    local stroke = themeButton:FindFirstChild("BrightRedOutline")
+    if stroke then stroke.Color = preset.color end
+    themeButton.Parent = settingsBody
+    themeButton.Activated:Connect(function() applyTheme(preset.color) end)
+end
+
+currentPage = menuPage
+addButton("Settings", function() animateWindow(settingsFrame, not settingsFrame.Visible) end)
+
+------------------------------------------------------------------
+-- KEYBINDS / CHARACTER EVENTS
+------------------------------------------------------------------
+track(UIS.InputBegan:Connect(function(input, processed)
     if processed then return end
     if input.KeyCode == hideKeyCode then
         if mainHidden then showMain() else hideMain() end
-    elseif input.KeyCode == Enum.KeyCode.F then
-        -- Reserved for compatibility; use the Fly button to toggle flight.
     end
-end)
-player.CharacterAdded:Connect(function() stopFly() end)
+end))
+
+track(player.CharacterAdded:Connect(function(character)
+    stopFly()
+    clearInvisible()
+    if invisibleEnabled then applyInvisible(character) end
+    local humanoid = character:WaitForChild("Humanoid", 10)
+    if humanoid then
+        -- Only re-apply values you actually changed, so games with their own speeds still work.
+        if walkSpeed ~= 16 then humanoid.WalkSpeed = walkSpeed end
+        if jumpPower ~= 50 then humanoid.UseJumpPower = true; humanoid.JumpPower = jumpPower end
+    end
+end))
+
 for _, object in ipairs(gui:GetDescendants()) do rememberText(object) end
 
--- Organize the main menu: gameplay/mod controls first, utility pages at the bottom.
+-- Order inside each tab.
 local orderedItems = {
+    -- Movement
     FlyOFFButton = 10,
     NoclipOFFButton = 20,
-    ESPOFFButton = 30,
-    ItemESPOFFButton = 35,
-    WalkSpeedSliderRow = 40,
-    JumpPowerSliderRow = 50,
-    InfiniteJumpOFFButton = 60,
-    ResetMovementButton = 70,
-    ClickTPOFFButton = 80,
-    CreditsButton = 100,
-    HideGUIQButton = 110,
-    HubsButton = 120,
-    SettingsButton = 130,
-    JustaBaseplateHubButton = 140,
+    WalkSpeedSliderRow = 30,
+    JumpPowerSliderRow = 40,
+    InfiniteJumpOFFButton = 50,
+    ResetMovementButton = 60,
+    ClickTPOFFButton = 70,
+    -- Visuals
+    InvisibleOFFButton = 10,
+    ESPOFFButton = 20,
+    ItemESPOFFButton = 30,
+    -- Fun
+    TouchFlingButton = 10,
+    DestroyAllTouchFlingScriptsButton = 20,
+    -- Scripts
+    HubsButton = 10,
+    OurScriptsButton = 15,
+    JustaBaseplateHubButton = 20,
+    -- Menu
+    CreditsButton = 10,
+    HideGUIQButton = 20,
+    SettingsButton = 30,
 }
-for _, item in ipairs(list:GetChildren()) do
-    local order = orderedItems[item.Name]
-    if order then
-        item.LayoutOrder = order
-    elseif item:IsA("GuiObject") and item ~= layout then
-        -- Any future/unclassified buttons appear after the mod controls but before utilities.
-        item.LayoutOrder = 90
+for _, page in pairs(tabPages) do
+    for _, item in ipairs(page:GetChildren()) do
+        if item:IsA("GuiObject") then
+            item.LayoutOrder = orderedItems[item.Name] or 90
+        end
     end
 end
-layout.SortOrder = Enum.SortOrder.LayoutOrder
 
--- Startup intro: red flashes, laugh sound, message card morphs into the main GUI.
--- Audio asset availability depends on Roblox permissions; change this ID if needed.
+-- Show how many things are on the menu (buttons and sliders across every tab).
+local function updateMenuCount()
+    local total = 0
+    for _, page in pairs(tabPages) do
+        for _, item in ipairs(page:GetChildren()) do
+            if item:IsA("GuiObject") then total += 1 end
+        end
+    end
+    setButtonText(menuCountLabel, "Items: " .. total)
+end
+updateMenuCount()
+
+------------------------------------------------------------------
+-- BUTTON TOOLTIPS
+------------------------------------------------------------------
+local tooltipsEnabled = true
+
+local tooltipDescriptions = {
+    ["Settings"] = "Open the settings menu to customize your client.",
+    ["Movement"] = "Fly, noclip, speed, jump, and teleport controls.",
+    ["Visuals"] = "Invisibility and ESP options.",
+    ["Fun"] = "Just-for-fun tools.",
+    ["FPS Counter"] = "Show your frames per second on screen (drag it anywhere).",
+    ["Scripts"] = "Script hubs and game-specific hubs.",
+    ["Menu"] = "Credits, hide GUI, and settings.",
+    ["Hubs"] = "Open the available hubs menu.",
+    ["Our Scripts"] = "Open our own collection of scripts.",
+    ["Credits"] = "View the credits for this client.",
+    ["Hide GUI (Q)"] = "Hide the main menu. Press your hide key to show it again.",
+    ["DISCONNECT"] = "Leave the current game.",
+    ["REJOIN"] = "Reconnect to the current game.",
+    ["RESET"] = "Reset your character.",
+    ["Noclip"] = "Toggle noclip mode.",
+    ["Invisible"] = "Hide your character on your screen (other players can still see you).",
+    ["ESP"] = "Toggle player ESP.",
+    ["Item ESP"] = "Toggle item ESP.",
+    ["Fly"] = "Toggle flight mode (WASD, Space, Shift).",
+    ["Infinite Jump"] = "Toggle infinite jumping.",
+    ["Reset Movement"] = "Restore your movement settings.",
+    ["Click TP"] = "Toggle click teleport.",
+    ["Enable Leet Speak"] = "Change text into Leet Speak.",
+    ["Disable Leet Speak"] = "Change text back to normal.",
+    ["Enable Dynamic animations"] = "Toggle smooth dragging and window transitions.",
+    ["Apply Max Walk Speed"] = "Apply the maximum walk speed setting.",
+    ["Set Hide Keybind"] = "Choose the key used to hide and show the GUI.",
+    ["Reset All Window Sizes"] = "Restore all windows to their original sizes.",
+    ["Enable Sizable Mode"] = "Allow the main window to be resized.",
+    ["Enable Settings Resizing"] = "Allow the settings window to be resized.",
+    ["Hide Main GUI"] = "Hide the main menu.",
+    ["Just a Baseplate Hub"] = "Open the Baseplate hub.",
+    ["Infinite Yield"] = "Load Infinite Yield.",
+    ["AirHub"] = "Load AirHub.",
+    ["Add Script Button"] = "Create a button from the name and script you typed.",
+    ["Role ESP"] = "Highlight murderer (red), sheriff (blue), and innocents (green).",
+    ["Gun ESP"] = "Highlight the dropped gun in yellow, visible through walls.",
+    ["Back"] = "Return to the previous menu.",
+}
+
+local tooltipScreen = Instance.new("ScreenGui")
+tooltipScreen.Name = "D3rpTooltipOverlay"
+tooltipScreen.ResetOnSpawn = false
+tooltipScreen.DisplayOrder = 1000
+tooltipScreen.IgnoreGuiInset = true
+tooltipScreen.Parent = playerGui
+table.insert(extraGuis, tooltipScreen)
+
+local tooltipFrame = Instance.new("Frame")
+tooltipFrame.Name = "Tooltip"
+tooltipFrame.Size = UDim2.fromOffset(230, 52)
+tooltipFrame.BackgroundColor3 = BLACK
+tooltipFrame.BorderSizePixel = 0
+tooltipFrame.Visible = false
+tooltipFrame.ZIndex = 1000
+tooltipFrame.Parent = tooltipScreen
+
+local tooltipStroke = Instance.new("UIStroke")
+tooltipStroke.Color = RED
+tooltipStroke.Thickness = 2
+tooltipStroke.Parent = tooltipFrame
+
+local tooltipText = Instance.new("TextLabel")
+tooltipText.Size = UDim2.new(1, -14, 1, -10)
+tooltipText.Position = UDim2.fromOffset(7, 5)
+tooltipText.BackgroundTransparency = 1
+tooltipText.TextColor3 = WHITE
+tooltipText.Font = Enum.Font.Code
+tooltipText.TextSize = 13
+tooltipText.TextWrapped = true
+tooltipText.TextXAlignment = Enum.TextXAlignment.Left
+tooltipText.TextYAlignment = Enum.TextYAlignment.Center
+tooltipText.ZIndex = 1001
+tooltipText.Parent = tooltipFrame
+
+local tooltipToken = 0
+
+local function moveTooltip()
+    if not tooltipFrame.Visible then return end
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+    local mouseLocation = UIS:GetMouseLocation()
+    local viewport = camera.ViewportSize
+    local x = math.clamp(mouseLocation.X + 16, 0, viewport.X - 240)
+    local y = math.clamp(mouseLocation.Y + 16, 0, viewport.Y - 62)
+    tooltipFrame.Position = UDim2.fromOffset(x, y)
+end
+
+local function showTooltip(description)
+    if not tooltipsEnabled or not description then return end
+    tooltipToken += 1
+    tooltipText.Text = description
+    tooltipFrame.Visible = true
+    moveTooltip()
+end
+
+local function hideTooltip()
+    tooltipToken += 1
+    tooltipFrame.Visible = false
+end
+
+local tooltipSkipNames = {
+    TooltipToggleButton = true,
+    ConfirmCloseButton = true,
+    CancelCloseButton = true,
+}
+
+local function attachTooltip(button)
+    if not button:IsA("TextButton") then return end
+    if tooltipSkipNames[button.Name] then return end
+    if button:GetAttribute("D3rpTooltipConnected") then return end
+    button:SetAttribute("D3rpTooltipConnected", true)
+
+    local function getDescription()
+        local text = originalTexts[button] or button.Text
+        if text == "" then return nil end
+        local description = tooltipDescriptions[text]
+        if not description then
+            local cleanText = (text:gsub(": ON$", ""))
+            cleanText = (cleanText:gsub(": OFF$", ""))
+            description = tooltipDescriptions[cleanText]
+        end
+        return description or ("Click to use " .. text .. ".")
+    end
+
+    button.MouseEnter:Connect(function() showTooltip(getDescription()) end)
+    button.MouseLeave:Connect(hideTooltip)
+    button.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement then moveTooltip() end
+    end)
+    -- Mobile: tap to show the description briefly.
+    button.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch then
+            showTooltip(getDescription())
+            local thisToken = tooltipToken
+            task.delay(2.5, function()
+                if tooltipToken == thisToken then hideTooltip() end
+            end)
+        end
+    end)
+end
+
+local function watchGui(screenGui)
+    for _, object in ipairs(screenGui:GetDescendants()) do attachTooltip(object) end
+    screenGui.DescendantAdded:Connect(attachTooltip)
+end
+watchGui(gui)
+watchGui(hubsGui)
+local baseplateGuiInstance = playerGui:FindFirstChild("D3rpJustABaseplateHubGui")
+if baseplateGuiInstance then watchGui(baseplateGuiInstance) end
+
+-- Button Descriptions toggle (Settings, y = 315)
+local tooltipToggle = Instance.new("TextButton")
+tooltipToggle.Name = "TooltipToggleButton"
+tooltipToggle.Position = UDim2.fromOffset(0, 315)
+tooltipToggle.Size = UDim2.new(1, 0, 0, 32)
+styleButton(tooltipToggle, "Button Descriptions: ON")
+tooltipToggle.TextSize = 14
+tooltipToggle.Parent = settingsBody
+rememberText(tooltipToggle)
+tooltipToggle.Activated:Connect(function()
+    tooltipsEnabled = not tooltipsEnabled
+    setButtonText(tooltipToggle, "Button Descriptions: " .. (tooltipsEnabled and "ON" or "OFF"))
+    if not tooltipsEnabled then hideTooltip() end
+end)
+
+------------------------------------------------------------------
+-- FPS COUNTER (toggle in Settings)
+------------------------------------------------------------------
+do
+    local fpsEnabled = false
+    local frameCount, elapsed = 0, 0
+
+    local fpsFrame = Instance.new("Frame")
+    fpsFrame.Name = "FPSCounter"
+    fpsFrame.Size = UDim2.fromOffset(92, 28)
+    fpsFrame.Position = UDim2.fromOffset(10, 10)
+    fpsFrame.BackgroundColor3 = BLACK
+    fpsFrame.BorderSizePixel = 0
+    fpsFrame.Active = true
+    fpsFrame.Visible = false
+    fpsFrame.Parent = gui
+    addDoubleOutline(fpsFrame, 1)
+
+    local fpsLabel = Instance.new("TextLabel")
+    fpsLabel.Name = "FPSLabel"
+    fpsLabel.Size = UDim2.fromScale(1, 1)
+    fpsLabel.BackgroundTransparency = 1
+    fpsLabel.Text = "FPS: --"
+    fpsLabel.TextColor3 = WHITE
+    fpsLabel.Font = Enum.Font.Code
+    fpsLabel.TextSize = 14
+    fpsLabel.Parent = fpsFrame
+    makeDraggable(fpsFrame, fpsFrame)
+
+    local fpsToggle = settingsButton("FPSCounterToggleButton", "FPS Counter: OFF", 355, 32)
+    fpsToggle.TextSize = 14
+    rememberText(fpsToggle)
+    fpsToggle.Activated:Connect(function()
+        fpsEnabled = not fpsEnabled
+        setButtonText(fpsToggle, "FPS Counter: " .. (fpsEnabled and "ON" or "OFF"))
+        fpsFrame.Visible = fpsEnabled
+        frameCount, elapsed = 0, 0
+        fpsLabel.Text = "FPS: --"
+    end)
+
+    -- Updates twice a second; does nothing while the counter is off.
+    track(RunService.RenderStepped:Connect(function(dt)
+        if not fpsEnabled then return end
+        frameCount += 1
+        elapsed += dt
+        if elapsed >= 0.5 then
+            local fps = math.floor(frameCount / elapsed + 0.5)
+            fpsLabel.Text = "FPS: " .. fps
+            fpsLabel.TextColor3 = fps >= 50 and Color3.fromRGB(80, 255, 120)
+                or (fps >= 30 and Color3.fromRGB(255, 200, 60) or RED)
+            frameCount, elapsed = 0, 0
+        end
+    end))
+end
+
+------------------------------------------------------------------
+-- CLOSE CONFIRMATION
+------------------------------------------------------------------
+do
+local closeBusy = false
+
+local closeOverlay = Instance.new("Frame")
+closeOverlay.Name = "CloseConfirmationOverlay"
+closeOverlay.Size = UDim2.fromScale(1, 1)
+closeOverlay.BackgroundColor3 = BLACK
+closeOverlay.BackgroundTransparency = 1
+closeOverlay.BorderSizePixel = 0
+closeOverlay.Visible = false
+closeOverlay.Active = true
+closeOverlay.ZIndex = 100
+closeOverlay.Parent = gui
+
+local confirmFrame = Instance.new("Frame")
+confirmFrame.Name = "CloseConfirmation"
+confirmFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+confirmFrame.Position = UDim2.fromScale(0.5, 0.5)
+confirmFrame.Size = UDim2.fromOffset(340, 175)
+confirmFrame.BackgroundColor3 = BLACK
+confirmFrame.BorderSizePixel = 0
+confirmFrame.ZIndex = 101
+confirmFrame.Parent = closeOverlay
+addDoubleOutline(confirmFrame, 3)
+
+local confirmScale = Instance.new("UIScale")
+confirmScale.Scale = 0.7
+confirmScale.Parent = confirmFrame
+
+local confirmTitle = Instance.new("TextLabel")
+confirmTitle.Size = UDim2.new(1, -20, 0, 35)
+confirmTitle.Position = UDim2.fromOffset(10, 12)
+confirmTitle.BackgroundTransparency = 1
+confirmTitle.Text = "ARE YOU SURE?"
+confirmTitle.TextColor3 = RED
+confirmTitle.Font = Enum.Font.Code
+confirmTitle.TextSize = 21
+confirmTitle.ZIndex = 102
+confirmTitle.Parent = confirmFrame
+
+local confirmDescription = Instance.new("TextLabel")
+confirmDescription.Size = UDim2.new(1, -24, 0, 48)
+confirmDescription.Position = UDim2.fromOffset(12, 52)
+confirmDescription.BackgroundTransparency = 1
+confirmDescription.Text = "Are you sure you want to close D3rp Client?"
+confirmDescription.TextColor3 = WHITE
+confirmDescription.Font = Enum.Font.Code
+confirmDescription.TextSize = 14
+confirmDescription.TextWrapped = true
+confirmDescription.ZIndex = 102
+confirmDescription.Parent = confirmFrame
+
+local function makeConfirmButton(name, label, x)
+    local button = Instance.new("TextButton")
+    button.Name = name
+    button.Size = UDim2.fromOffset(135, 35)
+    button.Position = UDim2.fromOffset(x, 120)
+    button.BackgroundColor3 = BLACK
+    button.BorderSizePixel = 0
+    button.Text = label
+    button.TextColor3 = WHITE
+    button.Font = Enum.Font.Code
+    button.TextSize = 14
+    button.AutoButtonColor = false
+    button.ZIndex = 102
+    button.Parent = confirmFrame
+    addDoubleOutline(button, 1)
+    button.MouseEnter:Connect(function() tween(button, 0.12, {BackgroundColor3 = DARK_RED}) end)
+    button.MouseLeave:Connect(function() tween(button, 0.12, {BackgroundColor3 = BLACK}) end)
+    return button
+end
+local yesButton = makeConfirmButton("ConfirmCloseButton", "YES, CLOSE", 22)
+local cancelButton = makeConfirmButton("CancelCloseButton", "CANCEL", 183)
+
+local function openConfirmation()
+    if closeBusy or closeOverlay.Visible then return end
+    hideTooltip()
+    closeOverlay.Visible = true
+    closeOverlay.BackgroundTransparency = 1
+    confirmScale.Scale = 0.7
+    tween(closeOverlay, 0.2, {BackgroundTransparency = 0.35})
+    tween(confirmScale, 0.3, {Scale = 1}, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+end
+
+local function cancelConfirmation()
+    if closeBusy or not closeOverlay.Visible then return end
+    tween(confirmScale, 0.16, {Scale = 0.75}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+    local fade = tween(closeOverlay, 0.18, {BackgroundTransparency = 1})
+    if fade then fade.Completed:Wait() end
+    if closeOverlay.Parent then closeOverlay.Visible = false end
+end
+
+-- Fully shuts the client down: features off, connections disconnected, GUIs destroyed.
+local function shutdownClient()
+    stopFly()
+    setNoclip(false)
+    setInvisible(false)
+    for _, connection in ipairs(connections) do connection:Disconnect() end
+    table.clear(connections)
+    for _, extra in ipairs(extraGuis) do
+        if extra and extra.Parent then extra:Destroy() end
+    end
+    gui:Destroy()
+end
+
+local function closeD3rpClient()
+    if closeBusy then return end
+    closeBusy = true
+    yesButton.Active = false
+    cancelButton.Active = false
+    closeButton.Active = false
+
+    tween(confirmScale, 0.18, {Scale = 0.8})
+    local popupFade = tween(closeOverlay, 0.18, {BackgroundTransparency = 1})
+    if popupFade then popupFade.Completed:Wait() end
+
+    local scale = main:FindFirstChild("CloseAnimationScale")
+    if not scale then
+        scale = Instance.new("UIScale")
+        scale.Name = "CloseAnimationScale"
+        scale.Scale = 1
+        scale.Parent = main
+    end
+    local shrink = tween(scale, 0.4, {Scale = 0.55}, Enum.EasingStyle.Back, Enum.EasingDirection.In)
+    tween(main, 0.32, {BackgroundTransparency = 1}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+
+    for _, object in ipairs(main:GetDescendants()) do
+        if object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") then
+            quickTween(object, 0.25, {TextTransparency = 1, BackgroundTransparency = 1})
+        elseif object:IsA("UIStroke") then
+            quickTween(object, 0.25, {Transparency = 1})
+        end
+    end
+
+    if shrink then shrink.Completed:Wait() end
+    shutdownClient()
+end
+
+closeButton.Activated:Connect(openConfirmation)
+yesButton.Activated:Connect(closeD3rpClient)
+cancelButton.Activated:Connect(cancelConfirmation)
+end
+
+------------------------------------------------------------------
+-- NOTIFICATIONS (slide in, stack, drag down to dismiss)
+------------------------------------------------------------------
+do
+local joinNoticeGui = Instance.new("ScreenGui")
+joinNoticeGui.Name = "D3rpJoinNotifications"
+joinNoticeGui.ResetOnSpawn = false
+joinNoticeGui.DisplayOrder = 200
+joinNoticeGui.Parent = playerGui
+table.insert(extraGuis, joinNoticeGui)
+
+local noticeStack = Instance.new("Frame")
+noticeStack.Name = "NotificationStack"
+noticeStack.AnchorPoint = Vector2.new(1, 0)
+noticeStack.Position = UDim2.new(1, -18, 0, 18)
+noticeStack.Size = UDim2.fromOffset(300, 500)
+noticeStack.BackgroundTransparency = 1
+noticeStack.Parent = joinNoticeGui
+
+local notifications = {}
+local draggingNotice = nil
+local dragStartY = 0
+local dragStartPosition
+local dragDistance = 0
+
+local function setNoticeTransparency(card, amount)
+    amount = math.clamp(amount, 0, 1)
+    if not card or not card.Parent then return end
+    card.BackgroundTransparency = 0.05 + amount * 0.95
+    for _, object in ipairs(card:GetDescendants()) do
+        if object:IsA("TextLabel") then
+            object.TextTransparency = amount
+        elseif object:IsA("UIStroke") then
+            object.Transparency = amount
+        elseif object:IsA("Frame") then
+            object.BackgroundTransparency = amount
+        end
+    end
+end
+
+local function reflowNotices()
+    for index, card in ipairs(notifications) do
+        if card.Parent and card ~= draggingNotice then
+            TweenService:Create(
+                card,
+                TweenInfo.new(0.35, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+                {Position = UDim2.fromOffset(0, (index - 1) * 74)}
+            ):Play()
+        end
+    end
+end
+
+local function removeNotice(card)
+    for index, existing in ipairs(notifications) do
+        if existing == card then
+            table.remove(notifications, index)
+            break
+        end
+    end
+    if draggingNotice == card then draggingNotice = nil end
+    if card and card.Parent then card:Destroy() end
+    reflowNotices()
+end
+
+local function fadeNotice(card, delay)
+    task.delay(delay, function()
+        while card.Parent and draggingNotice == card do task.wait(0.1) end
+        if not card.Parent then return end
+        local info = TweenInfo.new(0.6, Enum.EasingStyle.Quad)
+        TweenService:Create(card, info, {BackgroundTransparency = 1}):Play()
+        for _, object in ipairs(card:GetDescendants()) do
+            if object:IsA("TextLabel") then
+                TweenService:Create(object, info, {TextTransparency = 1}):Play()
+            elseif object:IsA("UIStroke") then
+                TweenService:Create(object, info, {Transparency = 1}):Play()
+            elseif object:IsA("Frame") then
+                TweenService:Create(object, info, {BackgroundTransparency = 1}):Play()
+            end
+        end
+        task.wait(0.65)
+        removeNotice(card)
+    end)
+end
+
+local function makeNoticeCard(name)
+    local card = Instance.new("Frame")
+    card.Name = name
+    card.Size = UDim2.fromOffset(300, 64)
+    card.Position = UDim2.fromOffset(320, 0) -- starts off to the right, then slides in
+    card.BackgroundColor3 = BLACK
+    card.BackgroundTransparency = 0.05
+    card.BorderSizePixel = 0
+    card.ClipsDescendants = true
+    card.Parent = noticeStack
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Name = "NotificationOutline"
+    stroke.Color = ACCENT
+    stroke.Thickness = 2
+    stroke.Parent = card
+
+    card.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            draggingNotice = card
+            dragStartY = input.Position.Y
+            dragStartPosition = card.Position
+            dragDistance = 0
+        end
+    end)
+    return card
+end
+
+local function pushNotice(card)
+    table.insert(notifications, 1, card)
+    reflowNotices()
+    fadeNotice(card, 5)
+end
+
+local function createJoinNotification(joiningPlayer)
+    local card = makeNoticeCard("JoinNotification")
+
+    local accent = Instance.new("Frame")
+    accent.Name = "AccentLine"
+    accent.Size = UDim2.new(0, 5, 1, 0)
+    accent.BackgroundColor3 = ACCENT
+    accent.BorderSizePixel = 0
+    accent.Parent = card
+
+    local title = Instance.new("TextLabel")
+    title.Name = "NotificationTitle"
+    title.Position = UDim2.fromOffset(15, 7)
+    title.Size = UDim2.new(1, -25, 0, 20)
+    title.BackgroundTransparency = 1
+    title.Text = "PLAYER JOINED"
+    title.TextColor3 = ACCENT
+    title.Font = Enum.Font.Code
+    title.TextSize = 13
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = card
+
+    local message = Instance.new("TextLabel")
+    message.Name = "PlayerName"
+    message.Position = UDim2.fromOffset(15, 29)
+    message.Size = UDim2.new(1, -25, 0, 25)
+    message.BackgroundTransparency = 1
+    message.Text = joiningPlayer.DisplayName .. "  (@" .. joiningPlayer.Name .. ")"
+    message.TextColor3 = WHITE
+    message.Font = Enum.Font.Code
+    message.TextSize = 13
+    message.TextTruncate = Enum.TextTruncate.AtEnd
+    message.TextXAlignment = Enum.TextXAlignment.Left
+    message.Parent = card
+
+    pushNotice(card)
+end
+
+local function createBannerNotification(name, text, color, font, size)
+    local card = makeNoticeCard(name)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -16, 1, 0)
+    label.Position = UDim2.fromOffset(8, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = color
+    label.Font = font
+    label.TextSize = size
+    label.Parent = card
+    pushNotice(card)
+end
+
+track(UIS.InputChanged:Connect(function(input)
+    if not draggingNotice then return end
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        local deltaY = input.Position.Y - dragStartY
+        dragDistance = math.max(0, deltaY)
+        draggingNotice.Position = UDim2.new(0, 0, 0, dragStartPosition.Y.Offset + deltaY)
+        setNoticeTransparency(draggingNotice, math.clamp(dragDistance / 150, 0, 1))
+    end
+end))
+
+track(UIS.InputEnded:Connect(function(input)
+    if not draggingNotice then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        local card = draggingNotice
+        draggingNotice = nil
+        if dragDistance >= 150 then
+            removeNotice(card)
+        else
+            setNoticeTransparency(card, 0)
+            reflowNotices()
+        end
+    end
+end))
+
+track(Players.PlayerAdded:Connect(function(joiningPlayer)
+    if joiningPlayer ~= player then createJoinNotification(joiningPlayer) end
+end))
+
+-- Owner welcome
+if player.UserId == OWNER_USER_ID then
+    createBannerNotification("OwnerWelcomeNotification", "WELCOME OWNER", ACCENT, Enum.Font.Code, 19)
+end
+
+-- Owner already in the lobby
+for _, lobbyPlayer in ipairs(Players:GetPlayers()) do
+    if lobbyPlayer.UserId == OWNER_USER_ID and lobbyPlayer ~= player then
+        createBannerNotification("OwnerInLobbyNotification", "THE OWNER IS IN YOUR LOBBY", WHITE, Enum.Font.GothamBold, 15)
+        break
+    end
+end
+end
+
+------------------------------------------------------------------
+-- STARTUP INTRO
+-- Red flashes, laugh sound, message card morphs into the main GUI.
+-- Audio availability depends on Roblox permissions; change the ID if needed.
+------------------------------------------------------------------
+do
 main.Visible = false
 local introGui = Instance.new("ScreenGui")
 introGui.Name = "D3rpStartupIntro"
@@ -1432,6 +2362,7 @@ introGui.IgnoreGuiInset = true
 introGui.ResetOnSpawn = false
 introGui.DisplayOrder = 100
 introGui.Parent = playerGui
+table.insert(extraGuis, introGui)
 
 local flash = Instance.new("Frame")
 flash.Name = "RedFlash"
@@ -1473,8 +2404,7 @@ laugh.Parent = introGui
 pcall(function() laugh:Play() end)
 
 task.spawn(function()
-    -- Smooth red flashes, then a soft fade to black before the intro card appears.
-    for i = 1, 3 do
+    for _ = 1, 3 do
         tween(flash, 0.22, {BackgroundColor3 = RED, BackgroundTransparency = 0.05})
         task.wait(0.22)
         tween(flash, 0.32, {BackgroundTransparency = 1})
@@ -1491,9 +2421,12 @@ task.spawn(function()
     task.wait(0.72)
     tween(flash, 0.55, {BackgroundTransparency = 1})
     task.wait(0.58)
-    introGui:Destroy()
-    main.Visible = true
-    animateWindow(main, true, UDim2.fromOffset(350, 420))
+    if introGui.Parent then introGui:Destroy() end
+    if main.Parent then
+        main.Visible = true
+        animateWindow(main, true, UDim2.fromOffset(350, 420))
+    end
 end)
+end
 
-print("D3rp Client V1.0.3 loaded!")
+print("D3rp Client V1.0.7 loaded!")
