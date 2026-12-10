@@ -1,4 +1,4 @@
--- D3rp Client V1.0.7
+ -- D3rp Client V1.0.7
 -- LocalScript for your own Roblox experience.
 -- Black / bright-red interface, double outlines, Settings, and smooth dynamic animations.
 
@@ -1293,6 +1293,106 @@ end
 Workspace.DescendantAdded:Connect(highlightGun)
 ]==])
 
+addSavedScript("Role + Gun ESP (E)", [==[
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local localPlayer = Players.LocalPlayer
+
+-- Config
+local TOGGLE_KEY = Enum.KeyCode.E
+local SHOW_INNOCENTS = false
+local GUN_DROP_NAME = "GunDrop" -- change to match your copy's dropped gun
+
+local COLORS = {
+	Murderer = Color3.fromRGB(255, 0, 0),
+	Sheriff = Color3.fromRGB(0, 120, 255),
+	Innocent = Color3.fromRGB(0, 255, 0),
+	Gun = Color3.fromRGB(255, 220, 0),
+}
+
+local enabled = true
+
+local function makeHighlight(parent, name, color)
+	local hl = parent:FindFirstChild(name)
+	if not hl then
+		hl = Instance.new("Highlight")
+		hl.Name = name
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.FillTransparency = 0.5
+		hl.Parent = parent
+	end
+	hl.FillColor = color
+	hl.OutlineColor = color
+	hl.Enabled = true
+	return hl
+end
+
+-- Role detection (tool-based; swap for an attribute if your copy uses one)
+local function getRole(player)
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	local function has(toolName)
+		return (player.Character and player.Character:FindFirstChild(toolName))
+			or (backpack and backpack:FindFirstChild(toolName))
+	end
+
+	if has("Knife") then return "Murderer" end
+	if has("Gun") then return "Sheriff" end
+	return "Innocent"
+end
+
+local function updatePlayer(player)
+	if player == localPlayer then return end
+	local char = player.Character
+	if not char then return end
+
+	local hl = char:FindFirstChild("RoleESP")
+	local role = getRole(player)
+
+	if not enabled or (role == "Innocent" and not SHOW_INNOCENTS) then
+		if hl then hl.Enabled = false end
+		return
+	end
+
+	makeHighlight(char, "RoleESP", COLORS[role])
+end
+
+-- Gun drop ESP
+local function highlightGun(obj)
+	if obj.Name ~= GUN_DROP_NAME then return end
+	local hl = makeHighlight(obj, "GunESP", COLORS.Gun)
+	hl.FillTransparency = 0.3
+	hl.Enabled = enabled
+end
+
+for _, obj in ipairs(Workspace:GetDescendants()) do
+	highlightGun(obj)
+end
+Workspace.DescendantAdded:Connect(highlightGun)
+
+-- Toggle key
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == TOGGLE_KEY then
+		enabled = not enabled
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj.Name == "GunESP" and obj:IsA("Highlight") then
+				obj.Enabled = enabled
+			end
+		end
+	end
+end)
+
+-- Update players every frame
+RunService.Heartbeat:Connect(function()
+	for _, player in ipairs(Players:GetPlayers()) do
+		updatePlayer(player)
+	end
+end)
+]==])
+
 addButton("Our Scripts", function() animateWindow(ourFrame, not ourFrame.Visible) end)
 
 ------------------------------------------------------------------
@@ -1807,6 +1907,7 @@ local tooltipDescriptions = {
     ["Add Script Button"] = "Create a button from the name and script you typed.",
     ["Role ESP"] = "Highlight murderer (red), sheriff (blue), and innocents (green).",
     ["Gun ESP"] = "Highlight the dropped gun in yellow, visible through walls.",
+    ["Role + Gun ESP (E)"] = "Role and gun drop ESP. Press E to toggle it on and off.",
     ["Back"] = "Return to the previous menu.",
 }
 
